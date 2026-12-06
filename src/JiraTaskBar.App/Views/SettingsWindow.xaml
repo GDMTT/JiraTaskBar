@@ -170,6 +170,21 @@
             <TabItem x:Name="TicketsTab" Header="Tickets">
                 <ScrollViewer Style="{StaticResource SettingsTabScroll}">
                     <StackPanel>
+                        <Label Content="Ticket folders _location" Target="{Binding ElementName=TicketFolderRootBox}"
+                               Padding="0" FontWeight="SemiBold" />
+                        <DockPanel Margin="0,4,0,4">
+                            <ui:Button DockPanel.Dock="Right" Content="Browse…" Margin="8,0,0,0"
+                                       Click="BrowseTicketFolder_Click" />
+                            <ui:TextBox x:Name="TicketFolderRootBox" />
+                        </DockPanel>
+                        <TextBlock Text="Create a folder for each pinned ticket. Leave the location blank to turn this off."
+                                   TextWrapping="Wrap" Opacity="0.75" Margin="0,0,0,12" />
+                        <Label Content="Other apps to open ticket _folders" Target="{Binding ElementName=TicketFolderAppsBox}"
+                               Padding="0" FontWeight="SemiBold" />
+                        <ui:TextBox x:Name="TicketFolderAppsBox" AcceptsReturn="True" MinLines="2" MaxLines="5"
+                                    VerticalScrollBarVisibility="Auto" Margin="0,4,0,4" />
+                        <TextBlock Text="One app per line, as Name = C:\path\App.exe. Explorer is always available when a location is set."
+                                   TextWrapping="Wrap" Opacity="0.75" Margin="0,0,0,16" />
                         <ui:ToggleSwitch x:Name="ShowTitlesSwitch" Margin="0,0,0,12"
                                          Content="Show ticket titles on the bar"
                                          IsEnabled="{Binding IsChecked, ElementName=ShowNumbersSwitch}" />

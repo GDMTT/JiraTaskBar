@@ -347,6 +347,29 @@ public sealed class AppController : IDisposable
         return (allIssues, distinctPins.Length, warning);
     }
 
+    internal async Task OpenTicketFolderAsync(string key, TicketFolderApp? app)
+    {
+        var root = Settings.TicketFolderRoot;
+        if (string.IsNullOrWhiteSpace(root)) return;
+        try
+        {
+            var opened = await Task.Run(() =>
+            {
+                var path = TicketFolders.EnsureFolder(root, key);
+                return app is null ? Shell.OpenFolder(path) : Shell.OpenFolderWith(path, app.ExecutablePath);
+            });
+            if (opened) return;
+        }
+        catch (Exception ex) when (TicketFolders.IsFolderError(ex))
+        {
+            Log.Error($"Could not open the folder for {key}", ex);
+        }
+
+        var hint = app is null ? "Check the folder location in Settings."
+            : $"Check the folder location and the executable path for {app.Name} in Settings.";
+        System.Windows.MessageBox.Show($"Could not open the folder for {key}. {hint}", "Ticket folder");
+    }
+
     public void ToggleTimer(string key) => Tracker.Toggle(key);
 
     public void OpenInBrowser(string key)
