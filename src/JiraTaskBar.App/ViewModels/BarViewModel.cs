@@ -111,7 +111,12 @@ public sealed partial class BarViewModel : ObservableObject
             _app.ReportAuthSuccess();
             StatusMessage = warning;
             Rebuild();
-            await Task.WhenAll(_app.Worklogs.RetryPendingAsync(), LoadSlasAsync(client, issues));
+            var settings = _app.Settings;
+            var folders = _app.EnsurePinnedTicketFoldersAsync(issues.Take(pinnedCount));
+            await Task.WhenAll(_app.Worklogs.RetryPendingAsync(), LoadSlasAsync(client, issues), folders);
+            if (ReferenceEquals(_app.Client, client) && ReferenceEquals(_app.Settings, settings) &&
+                await folders is { } folderWarning)
+                StatusMessage = warning is null ? folderWarning : $"{warning} {folderWarning}";
         }
         catch (JiraApiException ex) when (ex.StatusCode == 401)
         {
@@ -341,7 +346,8 @@ public sealed partial class BarViewModel : ObservableObject
             comment: t => _app.OpenCommentEditor(t),
             settings: () => _app.Settings,
             canComment: () => _app.Client is not null,
-            calendar: t => _app.OpenWorklogCalendar(t));
+            calendar: t => _app.OpenWorklogCalendar(t),
+            openFolder: (ticket, app) => _app.OpenTicketFolderAsync(ticket.Key, app));
         _byKey[issue.Key] = vm;
         return vm;
     }

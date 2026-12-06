@@ -22,18 +22,21 @@ public sealed partial class TicketViewModel : ObservableObject
     private readonly Action<TicketViewModel> _open;
     private readonly Action<TicketViewModel> _comment;
     private readonly Action<TicketViewModel> _calendar;
+    private readonly Func<TicketViewModel, TicketFolderApp?, Task>? _openFolder;
     private readonly Func<AppSettings> _settings;
     private readonly Func<bool> _canComment;
 
     public TicketViewModel(JiraIssue issue, Action<TicketViewModel> toggle, Action<TicketViewModel> open,
         Action<TicketViewModel> comment, Func<AppSettings>? settings = null, Func<bool>? canComment = null,
-        Action<TicketViewModel>? calendar = null)
+        Action<TicketViewModel>? calendar = null,
+        Func<TicketViewModel, TicketFolderApp?, Task>? openFolder = null)
     {
         _issue = issue;
         _toggle = toggle;
         _open = open;
         _comment = comment;
         _calendar = calendar ?? (_ => { });
+        _openFolder = openFolder;
         var defaults = new AppSettings();
         _settings = settings ?? (() => defaults);
         _canComment = canComment ?? (() => true);
@@ -96,6 +99,13 @@ public sealed partial class TicketViewModel : ObservableObject
     public bool ShowPriorityIcon => _settings().ShowPriorityIconOnBar;
     public bool ShowTypeIcon => _settings().ShowTypeIconOnBar;
 
+    public bool HasTicketFolder => _openFolder is not null && !string.IsNullOrWhiteSpace(_settings().TicketFolderRoot);
+    public IReadOnlyList<TicketFolderAction> TicketFolderActions => (HasTicketFolder ? _settings().TicketFolderApps ?? [] : [])
+        .OfType<TicketFolderApp>().Select(app => new TicketFolderAction(app.Name,
+            new AsyncRelayCommand(() => OpenFolderAsync(app)))).ToArray();
+
+    public bool HasTicketFolderApps => HasTicketFolder && _settings().TicketFolderApps?.OfType<TicketFolderApp>().Any() == true;
+
     public void RefreshDisplay()
     {
         OnPropertyChanged(nameof(PrimaryText));
@@ -103,7 +113,15 @@ public sealed partial class TicketViewModel : ObservableObject
         OnPropertyChanged(nameof(HasSubtitle));
         OnPropertyChanged(nameof(ShowPriorityIcon));
         OnPropertyChanged(nameof(ShowTypeIcon));
+        OnPropertyChanged(nameof(HasTicketFolder));
+        OnPropertyChanged(nameof(TicketFolderActions));
+        OnPropertyChanged(nameof(HasTicketFolderApps));
     }
+
+    private Task OpenFolderAsync(TicketFolderApp? app) => _openFolder?.Invoke(this, app) ?? Task.CompletedTask;
+
+    [RelayCommand]
+    private Task OpenFolderInExplorerAsync() => OpenFolderAsync(null);
 
     [RelayCommand]
     private void Toggle() => _toggle(this);
@@ -132,3 +150,5 @@ public sealed partial class TicketViewModel : ObservableObject
         return brush;
     }
 }
+
+public sealed record TicketFolderAction(string Name, IAsyncRelayCommand Command);

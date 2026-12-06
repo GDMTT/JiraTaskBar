@@ -86,6 +86,17 @@
                             <MenuItem Header="View time calendar…" Command="{Binding CalendarCommand}" />
                             <Separator />
                             <MenuItem Header="Open in Jira" Command="{Binding OpenInBrowserCommand}" />
+                            <MenuItem Header="Open folder in Explorer" Command="{Binding OpenFolderInExplorerCommand}"
+                                      Visibility="{Binding HasTicketFolder, Converter={StaticResource BoolToVisibility}}" />
+                            <MenuItem Header="Open folder with" ItemsSource="{Binding TicketFolderActions}"
+                                      Visibility="{Binding HasTicketFolderApps, Converter={StaticResource BoolToVisibility}}">
+                                <MenuItem.ItemContainerStyle>
+                                    <Style TargetType="MenuItem" BasedOn="{StaticResource {x:Type MenuItem}}">
+                                        <Setter Property="Header" Value="{Binding Name}" />
+                                        <Setter Property="Command" Value="{Binding Command}" />
+                                    </Style>
+                                </MenuItem.ItemContainerStyle>
+                            </MenuItem>
                         </ContextMenu>
                     </ui:Button.ContextMenu>
                     <ui:Button.ToolTip>

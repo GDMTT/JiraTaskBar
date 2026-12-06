@@ -33,6 +33,8 @@ public sealed class AppController : IDisposable
     private readonly Dictionary<string, CommentWindow> _commentWindows = new(StringComparer.OrdinalIgnoreCase);
     private WorklogCalendarWindow? _worklogWindow;
     private readonly List<Task> _inflightWorklogs = [];
+    private string? _initializedTicketFolderRoot;
+    private HashSet<string> _initializedTicketFolders = new(StringComparer.OrdinalIgnoreCase);
 
     private HttpClient? _http;
     private IReadOnlyList<JiraPriority>? _priorities;
@@ -345,6 +347,71 @@ public sealed class AppController : IDisposable
         };
         if (retained > 0) warning += $" Showing previously loaded details for {retained} added ticket(s).";
         return (allIssues, distinctPins.Length, warning);
+    }
+
+    internal async Task<string?> EnsurePinnedTicketFoldersAsync(IEnumerable<JiraIssue> pinned)
+    {
+        var root = Settings.TicketFolderRoot;
+        if (!string.Equals(root, _initializedTicketFolderRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            _initializedTicketFolderRoot = root;
+            _initializedTicketFolders = new(StringComparer.OrdinalIgnoreCase);
+        }
+        if (string.IsNullOrWhiteSpace(root)) return null;
+
+        var initialized = _initializedTicketFolders;
+        var pending = pinned.Select(ticket => ticket.Key).Where(key => !initialized.Contains(key)).ToArray();
+        if (pending.Length == 0) return null;
+
+        var created = await Task.Run(() => CreatePinnedFolders(root, pending));
+        initialized.UnionWith(created);
+        return (pending.Length - created.Count) switch
+        {
+            0 => null,
+            1 => "Could not create one pinned ticket folder. Check the folder location in Settings.",
+            var failures => $"Could not create {failures} pinned ticket folders. Check the folder location in Settings.",
+        };
+    }
+
+    private static List<string> CreatePinnedFolders(string root, IEnumerable<string> keys)
+    {
+        var created = new List<string>();
+        foreach (var key in keys)
+        {
+            try
+            {
+                TicketFolders.EnsureFolder(root, key);
+                created.Add(key);
+            }
+            catch (Exception ex) when (TicketFolders.IsFolderError(ex))
+            {
+                Log.Error($"Could not create folder for {key}", ex);
+            }
+        }
+        return created;
+    }
+
+    internal async Task OpenTicketFolderAsync(string key, TicketFolderApp? app)
+    {
+        var root = Settings.TicketFolderRoot;
+        if (string.IsNullOrWhiteSpace(root)) return;
+        try
+        {
+            var opened = await Task.Run(() =>
+            {
+                var path = TicketFolders.EnsureFolder(root, key);
+                return app is null ? Shell.OpenFolder(path) : Shell.OpenFolderWith(path, app.ExecutablePath);
+            });
+            if (opened) return;
+        }
+        catch (Exception ex) when (TicketFolders.IsFolderError(ex))
+        {
+            Log.Error($"Could not open the folder for {key}", ex);
+        }
+
+        var hint = app is null ? "Check the folder location in Settings."
+            : $"Check the folder location and the executable path for {app.Name} in Settings.";
+        System.Windows.MessageBox.Show($"Could not open the folder for {key}. {hint}", "Ticket folder");
     }
 
     public void ToggleTimer(string key) => Tracker.Toggle(key);
