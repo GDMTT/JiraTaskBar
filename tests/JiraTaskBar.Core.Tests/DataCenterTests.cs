@@ -188,6 +188,26 @@ public class DataCenterTests
         Assert.Equal(new Uri(Site, "secure/viewavatar?size=medium&avatarId=10100&avatarType=issuetype"), handler.Requests[3].Url);
     }
 
+    [Fact]
+    public async Task DataCenterReturnsTheNumericIdForACalendarCreateWithADescription()
+    {
+        var handler = new FakeHandler()
+            .Respond("""{"id":42}""", HttpStatusCode.Created)
+            .Respond("""
+                {"total":1,"worklogs":[{"id":42,"started":"2026-11-21T10:00:00.000+0000",
+                    "timeSpentSeconds":900,"author":{"name":"local-user","displayName":"Tester"},"comment":"Calendar notes"}]}
+                """);
+        var client = Create(handler);
+        var started = new DateTimeOffset(2026, 11, 21, 10, 0, 0, TimeSpan.Zero);
+
+        Assert.Equal("42", await client.AddWorklogWithIdAsync("IT-1", started, 900, "Calendar notes"));
+        using var payload = System.Text.Json.JsonDocument.Parse(handler.Requests[0].Body!);
+        Assert.Equal("Calendar notes", payload.RootElement.GetProperty("comment").GetString());
+        var worklog = Assert.Single(await client.GetWorklogsAsync("IT-1"));
+        Assert.Equal("42", worklog.Id);
+        Assert.Equal("Calendar notes", worklog.Comment);
+    }
+
     private static JiraClient Create(FakeHandler handler) => new(new HttpClient(handler),
         new JiraConnection(Site, Username, Password, IsDataCenter: true));
 

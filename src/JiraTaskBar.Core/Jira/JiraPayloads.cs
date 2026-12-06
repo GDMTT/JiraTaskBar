@@ -149,7 +149,7 @@ public static class JiraPayloads
             if (!DateTimeOffset.TryParse(startedText, CultureInfo.InvariantCulture,
                     DateTimeStyles.AllowWhiteSpaces, out var started)) continue;
             result.Add(new JiraWorklog(
-                item["id"]?.GetValue<string>() ?? string.Empty,
+                WorklogId(item["id"]) ?? string.Empty,
                 issueKey,
                 started,
                 item["timeSpentSeconds"]?.GetValue<int>() ?? 0,
@@ -161,6 +161,13 @@ public static class JiraPayloads
             });
         }
         return (result, node?["total"]?.GetValue<int>() ?? items.Count, items.Count);
+    }
+
+    internal static string? WorklogId(JsonNode? node)
+    {
+        if (node is not JsonValue value) return null;
+        if (value.TryGetValue<string>(out var text)) return text;
+        return value.TryGetValue<long>(out var id) && id >= 0 ? id.ToString(CultureInfo.InvariantCulture) : null;
     }
 
     private static string? AdfText(JsonNode? node)

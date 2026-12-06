@@ -45,6 +45,7 @@ public partial class AddWorklogWindow
     public bool WorklogSaved => _worklogSaved;
     public bool WorklogDeleted { get; private set; }
     public JiraIssue? SavedIssue { get; private set; }
+    internal JiraWorklog? SavedWorklog { get; private set; }
 
     private async void Save_Click(object sender, RoutedEventArgs e)
     {
@@ -69,14 +70,19 @@ public partial class AddWorklogWindow
                     return;
                 }
                 var changedDescription = !asTicketComment && description != (original.Comment ?? string.Empty).Trim();
-                await _client.UpdateWorklogAsync(issue.Key, changedDescription
-                    ? latest with { Comment = description, CommentDocument = null } : latest, started, seconds);
+                var payload = changedDescription
+                    ? latest with { Comment = description, CommentDocument = null } : latest;
+                await _client.UpdateWorklogAsync(issue.Key, payload, started, seconds);
+                SavedWorklog = payload with { Started = started, TimeSpentSeconds = seconds };
                 worklogId = latest.Id;
             }
-            else if (postLinkedComment)
-                worklogId = await _client.AddWorklogWithIdAsync(issue.Key, started, seconds);
             else
-                await _client.AddWorklogAsync(issue.Key, started, seconds, description);
+            {
+                var worklogComment = asTicketComment ? null : description;
+                worklogId = await _client.AddWorklogWithIdAsync(issue.Key, started, seconds, worklogComment);
+                if (worklogId is not null)
+                    SavedWorklog = new JiraWorklog(worklogId, issue.Key, started, seconds, "You", worklogComment);
+            }
             _worklogSaved = true;
             SavedIssue = issue;
 

@@ -327,6 +327,7 @@ public class WindowSmokeTests
             bar.Close();
             controller.Dispose();
             AssertCalendarClickEditsSavedWorklog(issue);
+            AssertCalendarShowsConfirmedChangeBeforeRangeReadCompletes(issue);
             app.Shutdown();
         });
     }
@@ -1017,6 +1018,68 @@ public class WindowSmokeTests
         finally { calendar.Close(); }
     }
 
+    private static void AssertCalendarShowsConfirmedChangeBeforeRangeReadCompletes(JiraIssue issue)
+    {
+        var today = DateOnly.FromDateTime(DateTime.Today);
+        var started = WorklogCalendarLayout.LocalDateTime(today, new TimeOnly(11, 0), TimeZoneInfo.Local);
+        var original = new JiraWorklog("12", issue.Key, started, 600, "Tester", null)
+            { AuthorAccountId = "test-account" };
+        var client = new NullJiraClient { Worklogs = [original] };
+        var calendar = new WorklogCalendarWindow(issue, client,
+            () => [new PendingWorklog(Guid.Empty, issue.Key, started.ToUniversalTime(), 300, null, 0)]);
+        var rangeRead = new TaskCompletionSource<IReadOnlyList<JiraWorklog>>();
+        try
+        {
+            calendar.Show();
+            Assert.True(calendar.RefreshAsync().GetAwaiter().GetResult());
+            var total = (TextBlock)calendar.FindName("RangeTotal");
+            Assert.Equal("Total: 15:00", total.Text);
+            var previousRangeReads = client.RangeReads;
+            client.ReadRange = (_, _) => rangeRead.Task;
+            var edit = ResizeSavedWorklog(1800);
+            Assert.True(edit.IsCompletedSuccessfully);
+            Assert.Equal(1800, client.UpdatedSeconds);
+            Assert.Equal(previousRangeReads + 1, client.RangeReads);
+            Assert.False(rangeRead.Task.IsCompleted);
+            Assert.Equal("Total: 35:00", total.Text);
+
+            // Release an older server snapshot after the save. The visible result must remain confirmed.
+            rangeRead.SetResult([original]);
+            calendar.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            Assert.Equal("Total: 35:00", total.Text);
+
+            // A second edit preflight can also see an earlier version. Preserve the visible edit
+            // without issuing another write, even when the response includes the full issue history.
+            client.ReadRange = null;
+            client.Worklogs = [original];
+            client.UpdatedWorklog = null;
+            ResizeSavedWorklog(1200).GetAwaiter().GetResult();
+            Assert.Null(client.UpdatedWorklog);
+            Assert.Equal("Total: 35:00", total.Text);
+
+            // A genuinely different version should replace the overlay, without another write.
+            client.Worklogs = [original with { TimeSpentSeconds = 2400 }];
+            ResizeSavedWorklog(1200).GetAwaiter().GetResult();
+            Assert.Null(client.UpdatedWorklog);
+            Assert.Equal("Total: 45:00", total.Text);
+        }
+        finally
+        {
+            rangeRead.TrySetCanceled();
+            calendar.Close();
+        }
+
+        Task ResizeSavedWorklog(int seconds)
+        {
+            var grid = CalendarField<Grid>(calendar, "_timeGrid");
+            var overlay = Assert.Single(grid.Children.OfType<Grid>());
+            var saved = overlay.Children.OfType<Grid>().SelectMany(host => host.Children.OfType<Border>())
+                .Single(block => block.ToolTip is string tooltip && tooltip.Contains("Saved in Jira", StringComparison.Ordinal));
+            return (Task)typeof(WorklogCalendarWindow).GetMethod("SaveCalendarEditAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(calendar, [saved.Tag, started, seconds])!;
+        }
+    }
+
     private static T CalendarField<T>(WorklogCalendarWindow window, string name) =>
         (T)typeof(WorklogCalendarWindow).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(window)!;
@@ -1166,6 +1229,8 @@ public class WindowSmokeTests
         public DateOnly? DiscoveryUntil { get; private set; }
         public JiraWorklog? UpdatedWorklog { get; set; }
         public int UpdatedSeconds { get; private set; }
+        public int RangeReads { get; private set; }
+        public Func<string, CancellationToken, Task<IReadOnlyList<JiraWorklog>>>? ReadRange { get; set; }
         public (string IssueKey, string WorklogId, string Text)? AddedWorklogComment { get; private set; }
         public JiraConnection Connection { get; init; } = new(new Uri("https://example.atlassian.net/"), "a@b.c", "t");
         public Task<JiraUser> GetMyselfAsync(CancellationToken ct = default) => Task.FromResult(new JiraUser("test-account", "Tester", null));
@@ -1188,6 +1253,12 @@ public class WindowSmokeTests
             Worklogs is null ? throw new NotSupportedException()
                 : Task.FromResult<IReadOnlyList<JiraWorklog>>(Worklogs.Where(worklog => worklog.IssueKey == issueKey)
                     .Select(worklog => worklog with { AuthorAccountId = worklog.AuthorAccountId ?? "test-account" }).ToList());
+        public Task<IReadOnlyList<JiraWorklog>> GetWorklogsAsync(string issueKey, DateTimeOffset? startedFrom,
+            DateTimeOffset startedUntil, CancellationToken ct = default)
+        {
+            RangeReads++;
+            return ReadRange?.Invoke(issueKey, ct) ?? GetWorklogsAsync(issueKey, ct);
+        }
         public Task AddWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, string? comment = null, CancellationToken ct = default) => throw new NotSupportedException();
         public Task UpdateWorklogAsync(string issueKey, JiraWorklog worklog, DateTimeOffset startedLocal, int timeSpentSeconds, CancellationToken ct = default)
         {

@@ -33,6 +33,14 @@ public interface IJiraClient
     Task AddCommentAsync(string issueKey, string wikiMarkup, bool isInternal, CancellationToken ct = default);
     Task AddWorklogCommentAsync(string issueKey, string worklogId, string wikiMarkup, CancellationToken ct = default);
     Task<string?> AddWorklogWithIdAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, CancellationToken ct = default);
+    async Task<string?> AddWorklogWithIdAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds,
+        string? comment, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(comment))
+            return await AddWorklogWithIdAsync(issueKey, startedLocal, timeSpentSeconds, ct);
+        await AddWorklogAsync(issueKey, startedLocal, timeSpentSeconds, comment, ct);
+        return null;
+    }
     /// <returns>The filename Jira stored the attachment under.</returns>
     Task<string> AddAttachmentAsync(string issueKey, string filePath, CancellationToken ct = default);
     /// <summary>The issue type's icon as PNG bytes, or null if Jira didn't return a usable PNG.</summary>
@@ -341,11 +349,15 @@ public sealed class JiraClient : IJiraClient
     public Task AddWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, string? comment = null, CancellationToken ct = default) =>
         PostWorklogAsync(issueKey, startedLocal, timeSpentSeconds, comment, ct);
 
-    public async Task<string?> AddWorklogWithIdAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, CancellationToken ct = default)
+    public Task<string?> AddWorklogWithIdAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, CancellationToken ct = default) =>
+        AddWorklogWithIdAsync(issueKey, startedLocal, timeSpentSeconds, null, ct);
+
+    public async Task<string?> AddWorklogWithIdAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds,
+        string? comment, CancellationToken ct = default)
     {
-        var response = await PostWorklogAsync(issueKey, startedLocal, timeSpentSeconds, null, ct);
-        return (response as JsonObject)?["id"] is JsonValue value &&
-            value.TryGetValue<string>(out var id) && IsNumericId(id) ? id : null;
+        var response = await PostWorklogAsync(issueKey, startedLocal, timeSpentSeconds, comment, ct);
+        var id = JiraPayloads.WorklogId((response as JsonObject)?["id"]);
+        return IsNumericId(id) ? id : null;
     }
 
     private Task<JsonNode?> PostWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds,
