@@ -752,19 +752,18 @@ public sealed class AppController : IDisposable
         _queueBrowser.Show();
     }
 
-    internal bool CanDropBrowserTicket(string key) => _queueBrowser?.DraggedTicket is { } issue &&
+    internal bool CanDropQueueTicket(string key) => _queueBrowser?.DraggedTicket is { } issue &&
         string.Equals(issue.Key, key, StringComparison.OrdinalIgnoreCase) && ReferenceEquals(Client, _queueBrowser.Client);
 
     internal bool HasDraggedQueueTicket => _queueBrowser?.DraggedTicket is not null;
 
-    internal void DropBrowserTicket(string key, string? anchor, bool after)
+    internal void DropQueueTicket(string key, string? anchor, bool after)
     {
-        if (!CanDropBrowserTicket(key) || _queueBrowser is not { DraggedTicket: { } issue } browser) return;
+        if (!CanDropQueueTicket(key) || _queueBrowser is not { DraggedTicket: { } issue } browser) return;
         browser.ReportPinStatus(EditTicketPin(browser.Client, issue, direction: 0, moveExisting: true, anchor, after).Message);
     }
 
-    internal async Task<(string Message, bool Success)> AddTicketByKeyAsync(IJiraClient client, string key,
-        string? anchor = null, bool after = false)
+    internal async Task<(string Message, bool Success)> AddTicketByKeyAsync(IJiraClient client, string key)
     {
         if (!ReferenceEquals(client, Client)) return ("The Jira connection changed. Try again.", false);
         if (TicketInput.ParseKey(key) is not { } normalizedKey) return ("Enter a Jira ticket key.", false);
@@ -773,7 +772,7 @@ public sealed class AppController : IDisposable
             var results = await client.FetchIssuesByKeyAsync([normalizedKey], _priorities ?? []);
             if (!ReferenceEquals(client, Client)) return ("The Jira connection changed. Try again.", false);
             var result = results.SingleOrDefault();
-            if (result?.Issue is { } issue) return PinTicket(client, issue, anchor, after);
+            if (result?.Issue is { } issue) return PinTicket(client, issue);
             return (result?.CanRetry == true ? "Could not look up the ticket. Try again."
                 : $"Jira did not return an accessible ticket for {key}.", false);
         }
@@ -798,8 +797,8 @@ public sealed class AppController : IDisposable
         return "Could not look up tickets in Jira. Try again.";
     }
 
-    internal (string Message, bool Success) PinTicket(IJiraClient client, JiraIssue issue, string? anchor = null, bool after = false) =>
-        EditTicketPin(client, issue, direction: 0, anchor: anchor, after: after);
+    internal (string Message, bool Success) PinTicket(IJiraClient client, JiraIssue issue) =>
+        EditTicketPin(client, issue, direction: 0);
 
     private (string Message, bool Success) EditTicketPin(IJiraClient source, JiraIssue issue, int direction, bool moveExisting = false,
         string? anchor = null, bool after = false)

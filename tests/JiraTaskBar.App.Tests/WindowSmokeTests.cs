@@ -49,7 +49,7 @@ public class WindowSmokeTests
             bar.PlaceFloating(null, null, monitor);
             bar.UpdateLayout();
             Assert.True(bar.ActualHeight > 0);
-            AssertBrowserDropTargets(controller, bar, monitor, issue);
+            AssertQueueDropTargets(controller, bar, monitor, issue);
             AssertQueueBrowserKeepsTheLatestSource(issue);
             var indicator = new DueDateIndicator { Width = 16, Height = 16 };
             System.Windows.Automation.AutomationProperties.SetName(indicator, "Due today");
@@ -361,7 +361,7 @@ public class WindowSmokeTests
         Assert.True(overdue[ring + 2] > overdue[ring + 1] * 2);
     }
 
-    private static void AssertBrowserDropTargets(AppController controller, BarWindow bar, MonitorInfo monitor, JiraIssue issue)
+    private static void AssertQueueDropTargets(AppController controller, BarWindow bar, MonitorInfo monitor, JiraIssue issue)
     {
         var second = new TicketViewModel(issue with { Key = "SD-43" }, _ => { }, _ => { }, _ => { });
         controller.Bar.Tickets.Add(second);
@@ -378,7 +378,7 @@ public class WindowSmokeTests
                 foreach (var (point, expected) in new[] { (before, false), (after, true) })
                 {
                     var hit = Assert.IsAssignableFrom<DependencyObject>(ticket.InputHitTest(point));
-                    var (anchor, afterAnchor) = bar.GetBrowserDropTarget(hit, element => ticket.TranslatePoint(point, element));
+                    var (anchor, afterAnchor) = bar.GetQueueDropTarget(hit, element => ticket.TranslatePoint(point, element));
                     Assert.Equal((second.Key, expected), (anchor, afterAnchor));
                     List<string> pins = [issue.Key, second.Key, "SD-44"];
                     Assert.True(TicketPinOrder.Place(pins, "SD-99", anchor, afterAnchor, moveExisting: true));
@@ -386,7 +386,7 @@ public class WindowSmokeTests
                         new[] { issue.Key, "SD-99", second.Key, "SD-44" }, pins);
                 }
             }
-            var (emptyAnchor, emptyAfter) = bar.GetBrowserDropTarget(bar, _ => default);
+            var (emptyAnchor, emptyAfter) = bar.GetQueueDropTarget(bar, _ => default);
             Assert.Equal((null, false), (emptyAnchor, emptyAfter));
             List<string> emptySpacePins = [issue.Key, second.Key];
             Assert.True(TicketPinOrder.Place(emptySpacePins, "SD-99", emptyAnchor, emptyAfter, moveExisting: true));
