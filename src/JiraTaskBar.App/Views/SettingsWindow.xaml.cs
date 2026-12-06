@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Net.Http;
-using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using CheckBox = System.Windows.Controls.CheckBox;
@@ -82,6 +81,9 @@ public partial class SettingsWindow : FluentWindow
             (current.WorklogTypeColors ?? []).Select(rule => $"{rule.Project} / {rule.IssueType} = {rule.Color}"));
         StartupSwitch.IsChecked = current.StartWithWindows;
         HideFromCaptureSwitch.IsChecked = current.HideFromScreenCapture;
+        TicketFolderRootBox.Text = current.TicketFolderRoot ?? string.Empty;
+        TicketFolderAppsBox.Text = string.Join(Environment.NewLine,
+            (current.TicketFolderApps ?? []).OfType<TicketFolderApp>().Select(app => $"{app.Name} = {app.ExecutablePath}"));
         ShowTitlesSwitch.IsChecked = current.ShowTitlesOnBar;
         ShowNumbersSwitch.IsChecked = current.ShowTicketNumbersOnBar || !current.ShowTitlesOnBar;
         ShowPrioritySwitch.IsChecked = current.ShowPriorityIconOnBar;
@@ -237,10 +239,15 @@ public partial class SettingsWindow : FluentWindow
         var seenKeys = new HashSet<string>(StringComparer.Ordinal);
         var additionalKeys = AdditionalTicketsBox.Text.Split(['\r', '\n', ',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries)
             .Select(key => key.ToUpperInvariant()).Where(seenKeys.Add).ToArray();
-        if (additionalKeys.FirstOrDefault(key => !TicketKeyPattern().IsMatch(key)) is { } invalidKey)
+        if (additionalKeys.FirstOrDefault(key => !TicketFolders.IsValidIssueKey(key)) is { } invalidKey)
         {
             SettingsTabs.SelectedItem = AddTicketsTab;
             ShowStatus(InfoBarSeverity.Error, $"Enter a Jira ticket key like ABC-123. Check the entry {invalidKey}.");
+            return;
+        }
+        if (!TryReadTicketFolders(out var folderRoot, out var folderApps))
+        {
+            SettingsTabs.SelectedItem = TicketsTab;
             return;
         }
         var workdays = WorkdaysPanel.Children.OfType<CheckBox>().Where(box => box.IsChecked == true)
@@ -287,6 +294,8 @@ public partial class SettingsWindow : FluentWindow
         {
             Jql = string.IsNullOrWhiteSpace(JqlBox.Text) ? AppSettings.DefaultJql : JqlBox.Text.Trim(),
             AdditionalTicketKeysBySite = siteKeys,
+            TicketFolderRoot = folderRoot,
+            TicketFolderApps = folderApps,
             RefreshMinutes = (int)Math.Clamp(RefreshBox.Value ?? 5, 1, 120),
             IdlePromptMinutes = (int)Math.Clamp(IdleBox.Value ?? 10, 0, 480),
             ShortSessions = ShortSessionBox.SelectedIndex == 0 ? ShortSessionMode.RoundUpToMinute : ShortSessionMode.Skip,
@@ -318,10 +327,55 @@ public partial class SettingsWindow : FluentWindow
         DialogResult = true;
     }
 
-    private static string FormatWorkTime(int minute) => FormattableString.Invariant($"{minute / 60:00}:{minute % 60:00}");
+    private void BrowseTicketFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new Microsoft.Win32.OpenFolderDialog { Title = "Choose the ticket folders location" };
+        if (picker.ShowDialog(this) == true) TicketFolderRootBox.Text = picker.FolderName;
+    }
 
-    [GeneratedRegex(@"\A[A-Z][A-Z0-9_]*-[0-9]+\z", RegexOptions.CultureInvariant)]
-    private static partial Regex TicketKeyPattern();
+    private bool TryReadTicketFolders(out string? root, out List<TicketFolderApp> apps)
+    {
+        root = null;
+        apps = [];
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(TicketFolderRootBox.Text))
+                root = TicketFolders.NormalizeRoot(TicketFolderRootBox.Text);
+        }
+        catch (Exception ex) when (TicketFolders.IsFolderError(ex))
+        {
+            ShowStatus(InfoBarSeverity.Error, "Enter a full path for the ticket folders.");
+            return false;
+        }
+
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in TicketFolderAppsBox.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var parts = line.Split('=', 2, StringSplitOptions.TrimEntries);
+            if (parts.Length != 2 || parts[0].Length == 0)
+            {
+                ShowStatus(InfoBarSeverity.Error, @"Use Name = C:\path\App.exe for each ticket folder app.");
+                return false;
+            }
+            if (!names.Add(parts[0]))
+            {
+                ShowStatus(InfoBarSeverity.Error, $"Choose a different name for each ticket folder app. {parts[0]} appears more than once.");
+                return false;
+            }
+            try
+            {
+                apps.Add(new TicketFolderApp(parts[0], TicketFolders.NormalizeExecutable(parts[1])));
+            }
+            catch (Exception ex) when (TicketFolders.IsFolderError(ex))
+            {
+                ShowStatus(InfoBarSeverity.Error, $"Enter the full path to a local .exe file for {parts[0]}.");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static string FormatWorkTime(int minute) => FormattableString.Invariant($"{minute / 60:00}:{minute % 60:00}");
 
     private static bool TryReadWorkTime(string text, out int minute)
     {

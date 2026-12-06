@@ -15,7 +15,7 @@
         Foreground="{DynamicResource TextFillColorPrimaryBrush}"
         BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
         BorderThickness="1"
-        AllowDrop="True" DragOver="BrowserTicket_DragOver" Drop="BrowserTicket_Drop"
+        AllowDrop="True" DragOver="QueueTicket_DragOver" Drop="QueueTicket_Drop"
         UseLayoutRounding="True">
 
     <Window.Resources>
@@ -46,7 +46,7 @@
         </DataTemplate>
 
         <DataTemplate x:Key="TicketTemplate" DataType="{x:Type vm:TicketViewModel}">
-            <Grid x:Name="Cell" Margin="3,2"
+            <Grid x:Name="Cell" Margin="3,2" MouseEnter="Ticket_MouseEnter"
                   Width="{Binding DataContext.ButtonWidth, RelativeSource={RelativeSource AncestorType=Window}}">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -86,6 +86,17 @@
                             <MenuItem Header="View time calendar…" Command="{Binding CalendarCommand}" />
                             <Separator />
                             <MenuItem Header="Open in Jira" Command="{Binding OpenInBrowserCommand}" />
+                            <MenuItem Header="Open folder in Explorer" Command="{Binding OpenFolderInExplorerCommand}"
+                                      Visibility="{Binding HasTicketFolder, Converter={StaticResource BoolToVisibility}}" />
+                            <MenuItem Header="Open folder with" ItemsSource="{Binding TicketFolderActions}"
+                                      Visibility="{Binding HasTicketFolderApps, Converter={StaticResource BoolToVisibility}}">
+                                <MenuItem.ItemContainerStyle>
+                                    <Style TargetType="MenuItem" BasedOn="{StaticResource {x:Type MenuItem}}">
+                                        <Setter Property="Header" Value="{Binding Name}" />
+                                        <Setter Property="Command" Value="{Binding Command}" />
+                                    </Style>
+                                </MenuItem.ItemContainerStyle>
+                            </MenuItem>
                         </ContextMenu>
                     </ui:Button.ContextMenu>
                     <ui:Button.ToolTip>
@@ -132,6 +143,9 @@
                         </StackPanel>
                     </Grid>
                 </ui:Button>
+                <Border Grid.Row="1" IsHitTestVisible="False" CornerRadius="4" BorderThickness="2"
+                        BorderBrush="{DynamicResource {x:Static SystemColors.HighlightBrushKey}}"
+                        Visibility="{Binding IsNew, Converter={StaticResource BoolToVisibility}}" />
                 <ui:Button x:Name="OpenButton" Grid.Row="1"
                            Visibility="Hidden"
                            HorizontalAlignment="Right" VerticalAlignment="Top"
@@ -165,8 +179,8 @@
             <ui:Button Content="{Binding FilterLabel}" ToolTip="{Binding FilterTooltip}" Click="Filter_Click"
                        Appearance="Transparent" Padding="3" MinWidth="0" MinHeight="0" FontSize="10" />
             <ui:SymbolIcon x:Name="RefreshWarning" Symbol="Warning24" Foreground="#F5A623" FontSize="16" Margin="3,0"
-                           VerticalAlignment="Center" Focusable="True" ToolTip="{Binding StatusMessage}"
-                           AutomationProperties.Name="{Binding StatusMessage}">
+                           VerticalAlignment="Center" Focusable="True" ToolTip="{Binding DisplayStatusMessage}"
+                           AutomationProperties.Name="{Binding DisplayStatusMessage}">
                 <ui:SymbolIcon.Style>
                     <Style TargetType="ui:SymbolIcon">
                         <Setter Property="Visibility" Value="Collapsed" />

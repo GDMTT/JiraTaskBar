@@ -40,6 +40,16 @@ public static class Shell
         return Start(info);
     }
 
+    public static bool OpenFolderWith(string path, string executablePath)
+    {
+        var executable = TicketFolders.NormalizeExecutable(executablePath);
+        if (!File.Exists(executable) || !Directory.Exists(path)) return false;
+
+        var info = new ProcessStartInfo(executable) { UseShellExecute = false };
+        info.ArgumentList.Add(path);
+        return Start(info);
+    }
+
     private static bool Start(ProcessStartInfo info)
     {
         try

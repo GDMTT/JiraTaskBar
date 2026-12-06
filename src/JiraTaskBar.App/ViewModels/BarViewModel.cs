@@ -12,7 +12,9 @@ namespace JiraTaskBar.App.ViewModels;
 public sealed partial class BarViewModel : ObservableObject
 {
     private readonly AppController _app;
+    private readonly TicketFolderInitializer _folderInitializer;
     private readonly Dictionary<string, TicketViewModel> _byKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _newTicketKeys = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<JiraIssue> _lastIssues = [];
     private int _pinnedCount;
     private IJiraClient? _slaOwner;
@@ -22,6 +24,8 @@ public sealed partial class BarViewModel : ObservableObject
     public BarViewModel(AppController app)
     {
         _app = app;
+        _folderInitializer = new((root, key) => TicketFolders.EnsureFolder(root, key),
+            warning => TicketFolderWarning = warning);
         Tickets.CollectionChanged += (_, _) => OnPropertyChanged(nameof(IsEmpty));
     }
 
@@ -60,20 +64,30 @@ public sealed partial class BarViewModel : ObservableObject
     private bool _isRefreshing;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasStatus), nameof(EmptyText))]
+    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(EmptyText))]
     private string? _statusMessage;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(EmptyText))]
+    private string? _ticketFolderWarning;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasPending), nameof(PendingTooltip))]
     private int _pendingWorklogs;
 
-    public bool HasStatus => !string.IsNullOrEmpty(StatusMessage);
+    public string? DisplayStatusMessage => (StatusMessage, TicketFolderWarning) switch
+    {
+        ({ } status, { } folderWarning) => $"{status} {folderWarning}",
+        var (status, folderWarning) => status ?? folderWarning,
+    };
+
+    public bool HasStatus => !string.IsNullOrEmpty(DisplayStatusMessage);
 
     public bool HasPending => PendingWorklogs > 0;
 
     public string PendingTooltip => $"{PendingWorklogs} worklog(s) not yet saved to Jira. Click for details.";
 
-    public string EmptyText => IsRefreshing ? "Loading…" : HasStatus ? "⚠ " + StatusMessage :
+    public string EmptyText => IsRefreshing ? "Loading…" : HasStatus ? "⚠ " + DisplayStatusMessage :
         Filter.IsActive ? "No tickets match your filters" : "No tickets match your query";
 
     internal void RequestRefresh()
@@ -111,6 +125,7 @@ public sealed partial class BarViewModel : ObservableObject
             _app.ReportAuthSuccess();
             StatusMessage = warning;
             Rebuild();
+            _ = _folderInitializer.QueueAsync(_app.Settings.TicketFolderRoot, issues.Take(pinnedCount).Select(issue => issue.Key));
             await Task.WhenAll(_app.Worklogs.RetryPendingAsync(), LoadSlasAsync(client, issues));
         }
         catch (JiraApiException ex) when (ex.StatusCode == 401)
@@ -211,7 +226,26 @@ public sealed partial class BarViewModel : ObservableObject
     /// <summary>Refreshes commands whose availability depends on the Jira connection.</summary>
     public void RefreshConnectionState()
     {
-        foreach (var t in Tickets) t.RefreshConnectionState();
+        _ = _folderInitializer.QueueAsync(null, []);
+        _newTicketKeys.Clear();
+        foreach (var ticket in Tickets)
+        {
+            ticket.IsNew = false;
+            ticket.RefreshConnectionState();
+        }
+    }
+
+    internal void MarkTicketAdded(IJiraClient client, string key)
+    {
+        _newTicketKeys.Add(key);
+        if (ReferenceEquals(client, _slaOwner) && Find(key) is { } ticket) ticket.IsNew = true;
+    }
+
+    internal void AcknowledgeTicket(TicketViewModel ticket)
+    {
+        if (!ticket.IsNew) return;
+        _newTicketKeys.Remove(ticket.Key);
+        ticket.IsNew = false;
     }
 
     private void Rebuild()
@@ -230,6 +264,7 @@ public sealed partial class BarViewModel : ObservableObject
             var vm = GetOrCreate(issue);
             vm.Issue = issue;
             vm.IsStale = false;
+            vm.IsNew = isPinned && _newTicketKeys.Contains(issue.Key);
             if (!Filter.Matches(issue, now, TimeZoneInfo.Local))
             {
                 if (!isPinned || !issue.Key.Equals(activeKey, StringComparison.OrdinalIgnoreCase)) continue;
@@ -336,12 +371,17 @@ public sealed partial class BarViewModel : ObservableObject
     {
         if (_byKey.TryGetValue(issue.Key, out var existing)) return existing;
         var vm = new TicketViewModel(issue,
-            toggle: t => _app.ToggleTimer(t.Key),
+            toggle: t =>
+            {
+                AcknowledgeTicket(t);
+                _app.ToggleTimer(t.Key);
+            },
             open: t => _app.OpenInBrowser(t.Key),
             comment: t => _app.OpenCommentEditor(t),
             settings: () => _app.Settings,
             canComment: () => _app.Client is not null,
-            calendar: t => _app.OpenWorklogCalendar(t));
+            calendar: t => _app.OpenWorklogCalendar(t),
+            openFolder: (ticket, app) => _app.OpenTicketFolderAsync(ticket.Key, app));
         _byKey[issue.Key] = vm;
         return vm;
     }

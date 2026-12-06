@@ -158,24 +158,36 @@ public partial class BarWindow : Window
         _ticketDragTicket = (sender as FrameworkElement)?.DataContext as TicketViewModel;
     }
 
-    private void BrowserTicket_DragOver(object sender, DragEventArgs e)
+    private void QueueTicket_DragOver(object sender, DragEventArgs e)
     {
-        e.Effects = e.Data.GetData(QueueBrowserWindow.TicketDragFormat, autoConvert: false) is string key &&
-            _app.CanDropBrowserTicket(key) ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Effects = QueueDropKey(e.Data) is not null ? ReadDropEffect(e.AllowedEffects) : DragDropEffects.None;
         e.Handled = true;
     }
 
-    private void BrowserTicket_Drop(object sender, DragEventArgs e)
+    private void QueueTicket_Drop(object sender, DragEventArgs e)
     {
-        if (e.Data.GetData(QueueBrowserWindow.TicketDragFormat, autoConvert: false) is not string key ||
-            !_app.CanDropBrowserTicket(key)) return;
-        var (anchor, after) = GetBrowserDropTarget(e.OriginalSource as DependencyObject, e.GetPosition);
-        _app.DropBrowserTicket(key, anchor, after);
-        e.Effects = DragDropEffects.Copy;
         e.Handled = true;
+        var key = QueueDropKey(e.Data);
+        e.Effects = key is not null ? ReadDropEffect(e.AllowedEffects) : DragDropEffects.None;
+        if (key is null || e.Effects == DragDropEffects.None) return;
+
+        var (anchor, after) = GetQueueDropTarget(e.OriginalSource as DependencyObject, e.GetPosition);
+        _app.DropQueueTicket(key, anchor, after);
     }
 
-    internal (string? Anchor, bool After) GetBrowserDropTarget(DependencyObject? source, Func<FrameworkElement, Point> position)
+    private string? QueueDropKey(IDataObject data) =>
+        _app.HasDraggedQueueTicket && data.TryGetData<string>(QueueBrowserWindow.TicketDragFormat, autoConvert: false, out var key) &&
+        _app.CanDropQueueTicket(key) ? key : null;
+
+    internal static DragDropEffects ReadDropEffect(DragDropEffects allowed) =>
+        (allowed & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : allowed & DragDropEffects.Link;
+
+    private void Ticket_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: TicketViewModel ticket }) _vm.AcknowledgeTicket(ticket);
+    }
+
+    internal (string? Anchor, bool After) GetQueueDropTarget(DependencyObject? source, Func<FrameworkElement, Point> position)
     {
         if (source is null || ItemsControl.ContainerFromElement(TicketItems, source) is not FrameworkElement target ||
             target.DataContext is not TicketViewModel ticket) return (null, false);

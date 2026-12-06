@@ -49,7 +49,7 @@ public class WindowSmokeTests
             bar.PlaceFloating(null, null, monitor);
             bar.UpdateLayout();
             Assert.True(bar.ActualHeight > 0);
-            AssertBrowserDropTargets(controller, bar, monitor, issue);
+            AssertQueueDropTargets(controller, bar, monitor, issue);
             AssertQueueBrowserKeepsTheLatestSource(issue);
             var indicator = new DueDateIndicator { Width = 16, Height = 16 };
             System.Windows.Automation.AutomationProperties.SetName(indicator, "Due today");
@@ -321,11 +321,13 @@ public class WindowSmokeTests
             finally { dataCenterSettings.Close(); }
 
             AssertAddedTicketsJoinTheQueue(controller, bar, issue);
+            AssertMenuAddsAndHighlightsTickets(controller, bar, issue);
             AssertFilteredRunningTicketsPreservePinOrder(controller, issue);
             typeof(AppController).GetProperty(nameof(AppController.IsExiting))!.SetValue(controller, true);
             bar.Close();
             controller.Dispose();
             AssertCalendarClickEditsSavedWorklog(issue);
+            AssertCalendarShowsConfirmedChangeBeforeRangeReadCompletes(issue);
             app.Shutdown();
         });
     }
@@ -360,7 +362,7 @@ public class WindowSmokeTests
         Assert.True(overdue[ring + 2] > overdue[ring + 1] * 2);
     }
 
-    private static void AssertBrowserDropTargets(AppController controller, BarWindow bar, MonitorInfo monitor, JiraIssue issue)
+    private static void AssertQueueDropTargets(AppController controller, BarWindow bar, MonitorInfo monitor, JiraIssue issue)
     {
         var second = new TicketViewModel(issue with { Key = "SD-43" }, _ => { }, _ => { }, _ => { });
         controller.Bar.Tickets.Add(second);
@@ -377,7 +379,7 @@ public class WindowSmokeTests
                 foreach (var (point, expected) in new[] { (before, false), (after, true) })
                 {
                     var hit = Assert.IsAssignableFrom<DependencyObject>(ticket.InputHitTest(point));
-                    var (anchor, afterAnchor) = bar.GetBrowserDropTarget(hit, element => ticket.TranslatePoint(point, element));
+                    var (anchor, afterAnchor) = bar.GetQueueDropTarget(hit, element => ticket.TranslatePoint(point, element));
                     Assert.Equal((second.Key, expected), (anchor, afterAnchor));
                     List<string> pins = [issue.Key, second.Key, "SD-44"];
                     Assert.True(TicketPinOrder.Place(pins, "SD-99", anchor, afterAnchor, moveExisting: true));
@@ -385,7 +387,7 @@ public class WindowSmokeTests
                         new[] { issue.Key, "SD-99", second.Key, "SD-44" }, pins);
                 }
             }
-            var (emptyAnchor, emptyAfter) = bar.GetBrowserDropTarget(bar, _ => default);
+            var (emptyAnchor, emptyAfter) = bar.GetQueueDropTarget(bar, _ => default);
             Assert.Equal((null, false), (emptyAnchor, emptyAfter));
             List<string> emptySpacePins = [issue.Key, second.Key];
             Assert.True(TicketPinOrder.Place(emptySpacePins, "SD-99", emptyAnchor, emptyAfter, moveExisting: true));
@@ -532,6 +534,63 @@ public class WindowSmokeTests
         {
             controller.Bar.StatusMessage = null;
             clientProperty.SetValue(controller, original);
+        }
+    }
+
+    private static void AssertMenuAddsAndHighlightsTickets(AppController controller, BarWindow bar, JiraIssue template)
+    {
+        var exact = template with { Key = "MENU-1", ProjectTypeKey = "software" };
+        var match = exact with { Key = "MENU-2", Summary = "Calendar bug" };
+        var client = new NullJiraClient
+        {
+            Connection = new(new Uri("https://menu-test.atlassian.net/"), "a@b.c", "token"),
+            QueueIssues = [match],
+            AddedLookups = [new("MENU-1", exact)],
+        };
+        var clientProperty = typeof(AppController).GetProperty(nameof(AppController.Client))!;
+        var original = controller.Client;
+        clientProperty.SetValue(controller, client);
+        var menu = controller.BuildMenu();
+        menu.PlacementTarget = bar;
+        try
+        {
+            menu.IsOpen = true;
+            var footer = Assert.IsType<AddTicketMenuItem>(menu.Items[^1]);
+            var panel = Assert.IsType<StackPanel>(footer.Header);
+            var row = Assert.IsType<DockPanel>(panel.Children[1]);
+            var add = Assert.IsType<Button>(row.Children[0]);
+            var search = Assert.IsType<Button>(row.Children[1]);
+            var input = Assert.IsType<TextBox>(row.Children[2]);
+
+            input.Text = "menu-1";
+            Assert.True(add.IsEnabled);
+            add.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Contains("MENU-1", client.RequestedAddedKeys);
+            var ticket = Assert.IsType<TicketViewModel>(controller.Bar.Find(exact.Key));
+            Assert.True(ticket.IsNew);
+            controller.Bar.RefreshDisplay();
+            Assert.True(ticket.IsNew);
+            controller.Bar.AcknowledgeTicket(ticket);
+            controller.Bar.RefreshDisplay();
+            Assert.False(ticket.IsNew);
+
+            input.Text = "Calendar bug";
+            search.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var matches = Assert.IsType<ListBox>(panel.Children[2]);
+            Assert.Single(matches.Items);
+            matches.SelectedIndex = 0;
+            Assert.True(add.IsEnabled);
+            add.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Assert.Equal(["MENU-1", "MENU-2"],
+                controller.Settings.AdditionalTicketKeysBySite[client.Connection.SiteUrl.AbsoluteUri]);
+            Assert.True(controller.Bar.Find(match.Key)?.IsNew);
+        }
+        finally
+        {
+            menu.IsOpen = false;
+            clientProperty.SetValue(controller, original);
+            controller.Settings.AdditionalTicketKeysBySite.Remove(client.Connection.SiteUrl.AbsoluteUri);
+            controller.Bar.RefreshConnectionState();
         }
     }
 
@@ -959,6 +1018,68 @@ public class WindowSmokeTests
         finally { calendar.Close(); }
     }
 
+    private static void AssertCalendarShowsConfirmedChangeBeforeRangeReadCompletes(JiraIssue issue)
+    {
+        var today = DateOnly.FromDateTime(DateTime.Today);
+        var started = WorklogCalendarLayout.LocalDateTime(today, new TimeOnly(11, 0), TimeZoneInfo.Local);
+        var original = new JiraWorklog("12", issue.Key, started, 600, "Tester", null)
+            { AuthorAccountId = "test-account" };
+        var client = new NullJiraClient { Worklogs = [original] };
+        var calendar = new WorklogCalendarWindow(issue, client,
+            () => [new PendingWorklog(Guid.Empty, issue.Key, started.ToUniversalTime(), 300, null, 0)]);
+        var rangeRead = new TaskCompletionSource<IReadOnlyList<JiraWorklog>>();
+        try
+        {
+            calendar.Show();
+            Assert.True(calendar.RefreshAsync().GetAwaiter().GetResult());
+            var total = (TextBlock)calendar.FindName("RangeTotal");
+            Assert.Equal("Total: 15:00", total.Text);
+            var previousRangeReads = client.RangeReads;
+            client.ReadRange = (_, _) => rangeRead.Task;
+            var edit = ResizeSavedWorklog(1800);
+            Assert.True(edit.IsCompletedSuccessfully);
+            Assert.Equal(1800, client.UpdatedSeconds);
+            Assert.Equal(previousRangeReads + 1, client.RangeReads);
+            Assert.False(rangeRead.Task.IsCompleted);
+            Assert.Equal("Total: 35:00", total.Text);
+
+            // Release an older server snapshot after the save. The visible result must remain confirmed.
+            rangeRead.SetResult([original]);
+            calendar.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+            Assert.Equal("Total: 35:00", total.Text);
+
+            // A second edit preflight can also see an earlier version. Preserve the visible edit
+            // without issuing another write, even when the response includes the full issue history.
+            client.ReadRange = null;
+            client.Worklogs = [original];
+            client.UpdatedWorklog = null;
+            ResizeSavedWorklog(1200).GetAwaiter().GetResult();
+            Assert.Null(client.UpdatedWorklog);
+            Assert.Equal("Total: 35:00", total.Text);
+
+            // A genuinely different version should replace the overlay, without another write.
+            client.Worklogs = [original with { TimeSpentSeconds = 2400 }];
+            ResizeSavedWorklog(1200).GetAwaiter().GetResult();
+            Assert.Null(client.UpdatedWorklog);
+            Assert.Equal("Total: 45:00", total.Text);
+        }
+        finally
+        {
+            rangeRead.TrySetCanceled();
+            calendar.Close();
+        }
+
+        Task ResizeSavedWorklog(int seconds)
+        {
+            var grid = CalendarField<Grid>(calendar, "_timeGrid");
+            var overlay = Assert.Single(grid.Children.OfType<Grid>());
+            var saved = overlay.Children.OfType<Grid>().SelectMany(host => host.Children.OfType<Border>())
+                .Single(block => block.ToolTip is string tooltip && tooltip.Contains("Saved in Jira", StringComparison.Ordinal));
+            return (Task)typeof(WorklogCalendarWindow).GetMethod("SaveCalendarEditAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(calendar, [saved.Tag, started, seconds])!;
+        }
+    }
+
     private static T CalendarField<T>(WorklogCalendarWindow window, string name) =>
         (T)typeof(WorklogCalendarWindow).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(window)!;
@@ -1108,6 +1229,8 @@ public class WindowSmokeTests
         public DateOnly? DiscoveryUntil { get; private set; }
         public JiraWorklog? UpdatedWorklog { get; set; }
         public int UpdatedSeconds { get; private set; }
+        public int RangeReads { get; private set; }
+        public Func<string, CancellationToken, Task<IReadOnlyList<JiraWorklog>>>? ReadRange { get; set; }
         public (string IssueKey, string WorklogId, string Text)? AddedWorklogComment { get; private set; }
         public JiraConnection Connection { get; init; } = new(new Uri("https://example.atlassian.net/"), "a@b.c", "t");
         public Task<JiraUser> GetMyselfAsync(CancellationToken ct = default) => Task.FromResult(new JiraUser("test-account", "Tester", null));
@@ -1130,6 +1253,12 @@ public class WindowSmokeTests
             Worklogs is null ? throw new NotSupportedException()
                 : Task.FromResult<IReadOnlyList<JiraWorklog>>(Worklogs.Where(worklog => worklog.IssueKey == issueKey)
                     .Select(worklog => worklog with { AuthorAccountId = worklog.AuthorAccountId ?? "test-account" }).ToList());
+        public Task<IReadOnlyList<JiraWorklog>> GetWorklogsAsync(string issueKey, DateTimeOffset? startedFrom,
+            DateTimeOffset startedUntil, CancellationToken ct = default)
+        {
+            RangeReads++;
+            return ReadRange?.Invoke(issueKey, ct) ?? GetWorklogsAsync(issueKey, ct);
+        }
         public Task AddWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, string? comment = null, CancellationToken ct = default) => throw new NotSupportedException();
         public Task UpdateWorklogAsync(string issueKey, JiraWorklog worklog, DateTimeOffset startedLocal, int timeSpentSeconds, CancellationToken ct = default)
         {
