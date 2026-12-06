@@ -125,6 +125,83 @@ public class WorklogCalendarDataTests
         Assert.Equal(["ABC-2:2", "ABC-1:3"], merged.Select(worklog => $"{worklog.IssueKey}:{worklog.Id}"));
     }
 
+    [Fact]
+    public void Confirmed_moves_reconcile_old_and_new_ranges_without_replacing_other_worklogs()
+    {
+        var boundary = WorklogCalendarLayout.LocalDateTime(CalendarRange.EndExclusive, TimeOnly.MinValue, TimeZoneInfo.Local);
+        var nextRange = new WorklogCalendarRange(CalendarRange.EndExclusive, CalendarRange.EndExclusive.AddDays(7));
+        var before = new JiraWorklog("1", "abc-1", boundary.AddMinutes(-30), 3600, "Me", null);
+        var after = before with { Started = boundary.AddHours(1), TimeSpentSeconds = 1200 };
+        var other = before with { IssueKey = "OTHER-1" };
+        var change = new ConfirmedCalendarWorklogChange(before, after);
+
+        Assert.True(change.Overlaps(CalendarRange));
+        Assert.True(change.Overlaps(nextRange));
+        Assert.Equal([other], change.Apply([before, other], CalendarRange));
+        Assert.Equal([other, after], change.Apply([before with { IssueKey = "ABC-1" }, other], nextRange));
+        Assert.False(change.IsReflectedBy(Result([]), CalendarRange));
+        Assert.False(change.IsReflectedBy(Result([before]), nextRange));
+        Assert.True(change.IsReflectedBy(Result([after with { IssueKey = "ABC-1" }]), nextRange));
+
+        static WorklogCalendarLoadResult Result(IReadOnlyList<JiraWorklog> logs) =>
+            new(logs, [], ["ABC-1"], 0, "me", false);
+    }
+
+    [Fact]
+    public void Confirmed_creates_and_deletes_reconcile_by_ticket_and_worklog_id()
+    {
+        var start = WorklogCalendarLayout.LocalDateTime(CalendarRange.Start, new TimeOnly(12, 0), TimeZoneInfo.Local);
+        var saved = new JiraWorklog("7", "ABC-1", start, 1800, "Me", "Saved");
+        var other = saved with { IssueKey = "ABC-2" };
+        var create = new ConfirmedCalendarWorklogChange(null, saved);
+        var delete = new ConfirmedCalendarWorklogChange(saved, null);
+
+        Assert.Equal([other, saved], create.Apply([other, saved with { TimeSpentSeconds = 600 }], CalendarRange));
+        Assert.Equal([other], delete.Apply([other, saved], CalendarRange));
+        Assert.False(delete.IsReflectedBy(new([saved], [], ["ABC-1"], 0, "me", false), CalendarRange));
+        Assert.False(delete.IsReflectedBy(new([], [], ["ABC-2"], 0, "me", false), CalendarRange));
+        Assert.True(delete.IsReflectedBy(new([], [], ["ABC-1"], 0, "me", false), CalendarRange));
+    }
+
+    [Fact]
+    public void Repeated_moves_and_deletion_cover_all_previously_affected_ranges()
+    {
+        var start = WorklogCalendarLayout.LocalDateTime(CalendarRange.Start, new TimeOnly(12, 0), TimeZoneInfo.Local);
+        var middleRange = new WorklogCalendarRange(CalendarRange.Start.AddDays(7), CalendarRange.EndExclusive.AddDays(7));
+        var lastRange = new WorklogCalendarRange(CalendarRange.Start.AddDays(14), CalendarRange.EndExclusive.AddDays(14));
+        var first = new JiraWorklog("1", "ABC-1", start, 3600, "Me", null);
+        var middle = first with { Started = start.AddDays(7) };
+        var last = first with { Started = start.AddDays(14) };
+        var changes = new ConfirmedCalendarWorklogChange(null, first).Then(new(first, middle)).Then(new(middle, last));
+        var deletion = changes.Then(new(last, null));
+
+        Assert.True(changes.Overlaps(middleRange));
+        Assert.Empty(changes.Apply([middle], middleRange));
+        Assert.False(changes.IsReflectedBy(new([middle], [], ["ABC-1"], 0, "me", false), middleRange));
+        Assert.True(changes.IsReflectedBy(new([last with { TimeSpentSeconds = 900 }], [], ["ABC-1"], 0, "me", false), lastRange));
+        Assert.True(deletion.Overlaps(CalendarRange));
+        Assert.True(deletion.Overlaps(middleRange));
+        Assert.Empty(deletion.Apply([middle], middleRange));
+        Assert.False(deletion.IsReflectedBy(new([], [], ["ABC-1"], 0, "me", false), lastRange));
+        Assert.True(deletion.IsReflectedBy(new([], [], ["ABC-1"], 0, "me", false),
+            new(CalendarRange.Start, lastRange.EndExclusive)));
+    }
+
+    [Fact]
+    public async Task Revalidating_without_a_preview_uses_one_range_read_per_ticket()
+    {
+        var baseline = new CalendarClient();
+        var experiment = new CalendarClient();
+        var issue = Issue("ABC-1");
+        await WorklogCalendarData.LoadAsync(baseline, [], issue, CalendarRange, CancellationToken.None, showPreview: _ => { });
+        await WorklogCalendarData.LoadAsync(experiment, [], issue, CalendarRange, CancellationToken.None);
+
+        Assert.Equal(2, baseline.DiscoveryRequestCount);
+        Assert.Equal(2, baseline.RequestedBounds.Count);
+        Assert.Equal(1, experiment.DiscoveryRequestCount);
+        Assert.Single(experiment.RequestedBounds);
+    }
+
     private sealed class CalendarClient : IJiraClient
     {
         public JiraConnection Connection { get; } = new(new Uri("https://example.atlassian.net/"), "me@example.com", "token");
@@ -134,6 +211,7 @@ public class WorklogCalendarDataTests
         public IReadOnlyList<JiraIssue> Discovered { get; init; } = [];
         public IReadOnlyList<JiraWorklog>? Worklogs { get; init; }
         public (string AccountId, DateOnly Until)? DiscoveryQuery { get; private set; }
+        public int DiscoveryRequestCount { get; private set; }
         public DateOnly? PreviewFrom { get; private set; }
         public List<(DateTimeOffset? From, DateTimeOffset Until)> RequestedBounds { get; } = [];
 
@@ -161,6 +239,7 @@ public class WorklogCalendarDataTests
         public Task<JiraUser> GetMyselfAsync(CancellationToken ct = default) => Task.FromResult(new JiraUser("my-account", "Me", null));
         public Task<IReadOnlyList<JiraIssue>> FindWorklogIssuesAsync(string accountId, DateOnly until, CancellationToken ct = default)
         {
+            DiscoveryRequestCount++;
             DiscoveryQuery = (accountId, until);
             return FailDiscovery ? throw new HttpRequestException("search unavailable") : Task.FromResult(Discovered);
         }

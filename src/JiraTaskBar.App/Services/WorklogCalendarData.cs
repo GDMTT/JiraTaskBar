@@ -11,6 +11,68 @@ internal sealed record WorklogCalendarLoadResult(
     string AccountId,
     bool DiscoveryFailed);
 
+internal sealed record ConfirmedCalendarWorklogChange(JiraWorklog? Before, JiraWorklog? After)
+{
+    private IReadOnlyList<JiraWorklog> EarlierVersions { get; init; } = [];
+    private JiraWorklog Identity => (After ?? Before)!;
+
+    public string IssueKey => Identity.IssueKey;
+
+    public bool Matches(JiraWorklog worklog) => worklog.Id == Identity.Id &&
+        worklog.IssueKey.Equals(IssueKey, StringComparison.OrdinalIgnoreCase);
+
+    public bool Overlaps(WorklogCalendarRange range) => IsInRange(Before, range) || IsInRange(After, range) ||
+        EarlierVersions.Any(worklog => IsInRange(worklog, range));
+
+    public ConfirmedCalendarWorklogChange Then(ConfirmedCalendarWorklogChange next) => next with
+    {
+        EarlierVersions = EarlierVersions.Concat(new[] { Before, After }.OfType<JiraWorklog>()).Distinct().ToArray(),
+    };
+
+    public IReadOnlyList<JiraWorklog> Apply(IReadOnlyList<JiraWorklog> worklogs, WorklogCalendarRange range)
+    {
+        var others = worklogs.Where(worklog => !Matches(worklog));
+        return (After is { } saved && IsInRange(saved, range) ? others.Append(saved) : others).ToArray();
+    }
+
+    public bool IsReflectedBy(WorklogCalendarLoadResult result, WorklogCalendarRange range)
+    {
+        if (!result.IssueKeys.Contains(IssueKey, StringComparer.OrdinalIgnoreCase)) return false;
+
+        var loaded = result.Worklogs.FirstOrDefault(Matches);
+        if (After is null)
+            return loaded is null && IsContainedInRange(Before, range) &&
+                EarlierVersions.All(previous => IsContainedInRange(previous, range));
+        // For a move out of this range, verify the new entry when loading its destination range.
+        if (!IsInRange(After, range) || loaded is null) return false;
+        // A complete read can also show a later edit or server-normalized values.
+        return SameVersion(loaded, After) || !SameVersion(loaded, Before) &&
+            !EarlierVersions.Any(previous => SameVersion(loaded, previous));
+    }
+
+    private static bool SameVersion(JiraWorklog loaded, JiraWorklog? expected) => expected is not null &&
+        loaded.Started == expected.Started && loaded.TimeSpentSeconds == expected.TimeSpentSeconds &&
+        string.Equals(loaded.Comment ?? string.Empty, expected.Comment ?? string.Empty, StringComparison.Ordinal);
+
+    private static bool IsInRange(JiraWorklog? worklog, WorklogCalendarRange range)
+    {
+        if (worklog is null || worklog.TimeSpentSeconds <= 0) return false;
+        var zone = TimeZoneInfo.Local;
+        var start = WorklogCalendarLayout.LocalDateTime(range.Start, TimeOnly.MinValue, zone);
+        var end = WorklogCalendarLayout.LocalDateTime(range.EndExclusive, TimeOnly.MinValue, zone);
+        return worklog.Started < end && (start - worklog.Started).TotalSeconds < worklog.TimeSpentSeconds;
+    }
+
+    private static bool IsContainedInRange(JiraWorklog? worklog, WorklogCalendarRange range)
+    {
+        if (worklog is null || worklog.TimeSpentSeconds <= 0) return true;
+        var zone = TimeZoneInfo.Local;
+        var start = WorklogCalendarLayout.LocalDateTime(range.Start, TimeOnly.MinValue, zone);
+        var end = WorklogCalendarLayout.LocalDateTime(range.EndExclusive, TimeOnly.MinValue, zone);
+        return worklog.Started >= start && (end - worklog.Started).TotalSeconds >= worklog.TimeSpentSeconds;
+    }
+}
+
 internal static class WorklogCalendarData
 {
     private sealed record IssueLoad(string Key, IReadOnlyList<JiraWorklog> Worklogs, Exception? Error);

@@ -40,6 +40,7 @@ public partial class WorklogCalendarWindow
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(2);
     private const int CachedRangeLimit = 24;
     private readonly Dictionary<WorklogCalendarRange, (WorklogCalendarLoadResult Result, DateTimeOffset LoadedAt)> _rangeCache = [];
+    private readonly List<ConfirmedCalendarWorklogChange> _confirmedChanges = [];
     private bool _isClosed;
     private DateOnly _anchor = DateOnly.FromDateTime(DateTime.Today);
     private WorklogCalendarView _view = WorklogCalendarView.Week;
@@ -99,18 +100,14 @@ public partial class WorklogCalendarWindow
         ApplyFocusIssue(issue);
     }
 
-    private void ApplyFocusIssue(JiraIssue issue)
+    private void ApplyFocusIssue(JiraIssue issue, bool refresh = true)
     {
         var changed = !_issue.Key.Equals(issue.Key, StringComparison.OrdinalIgnoreCase);
         _issue = issue;
         WindowTitle.Title = $"Time calendar – {issue.Key}";
         TicketTitle.Text = $"{issue.Key}  {issue.Summary}";
-        if (changed)
-        {
-            RenderScheduler();
-            _ = RefreshAsync();
-        }
-        else RenderScheduler();
+        RenderScheduler();
+        if (changed && refresh) _ = RefreshAsync();
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
@@ -137,13 +134,14 @@ public partial class WorklogCalendarWindow
         _localChangePending = false;
         RenderScheduler();
     }
-    private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+    private async void Refresh_Click(object sender, RoutedEventArgs e) => await LoadRangeAsync(manualRefresh: true);
 
     public Task<bool> RefreshAsync() => LoadRangeAsync();
 
     internal void InvalidateWorklogs() => _rangeCache.Clear();
 
-    private async Task<bool> LoadRangeAsync(bool navigating = false)
+    private async Task<bool> LoadRangeAsync(bool navigating = false, bool revalidatingChange = false,
+        bool manualRefresh = false)
     {
         if (_isClosed) return false;
         if (_calendarEdit is not null || _savingEdit)
@@ -159,7 +157,7 @@ public partial class WorklogCalendarWindow
         _load?.Cancel();
         _load = null;
         var hasCachedRange = _rangeCache.TryGetValue(range, out var cached);
-        if (hasCachedRange)
+        if (hasCachedRange && !revalidatingChange)
         {
             ApplyWorklogs(cached.Result);
             if (navigating && DateTimeOffset.UtcNow - cached.LoadedAt < CacheLifetime &&
@@ -176,28 +174,40 @@ public partial class WorklogCalendarWindow
         }
         else if (navigating)
         {
-            _worklogs = [];
+            _worklogs = ApplyConfirmedChanges([], range);
             _worklogIssues = [];
             SetLoadWarning(string.Empty);
         }
         if (navigating) RenderScheduler(resetScroll: true);
-        else _rangeCache.Clear();
+        else if (!revalidatingChange) _rangeCache.Clear();
 
         var load = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token);
         _load = load;
         RefreshButton.IsEnabled = false;
-        StatusText.Text = hasCachedRange ? "Refreshing your Jira worklogs…" : "Loading your Jira worklogs…";
+        StatusText.Text = revalidatingChange || hasCachedRange ? "Refreshing your Jira worklogs…" : "Loading your Jira worklogs…";
         try
         {
+            var changedIssueKeys = _confirmedChanges.Where(change => change.Overlaps(range))
+                .Select(change => change.IssueKey).ToArray();
             var result = await WorklogCalendarData.LoadAsync(_client, _issues(), selectedIssue, range,
-                load.Token, _localIssueKeys, hasCachedRange ? null : ShowPreview);
+                load.Token, _localIssueKeys.Concat(changedIssueKeys),
+                hasCachedRange || revalidatingChange || changedIssueKeys.Length > 0 ? null : ShowPreview);
             if (!IsCurrent()) return false;
             if (_calendarEdit is not null || _savingEdit)
             {
                 _refreshPending = true;
                 return false;
             }
-            if (!result.DiscoveryFailed && result.FailedIssueCount == 0)
+            var complete = !result.DiscoveryFailed && result.FailedIssueCount == 0;
+            if (revalidatingChange && !complete)
+            {
+                ReportLoaded(result);
+                return false;
+            }
+            if (complete)
+                _confirmedChanges.RemoveAll(change => change.Overlaps(range) &&
+                    (manualRefresh || change.IsReflectedBy(result, range)));
+            if (complete && !_confirmedChanges.Any(change => change.Overlaps(range)))
             {
                 _rangeCache[range] = (result, DateTimeOffset.UtcNow);
                 if (_rangeCache.Count > CachedRangeLimit)
@@ -205,6 +215,8 @@ public partial class WorklogCalendarWindow
             }
             ApplyWorklogs(result);
             ReportLoaded(result);
+            if (complete && _confirmedChanges.Any(change => change.Overlaps(range)))
+                SetLoadWarning("Showing confirmed changes while Jira's refreshed worklogs catch up.");
             RenderScheduler();
             return true;
         }
@@ -246,9 +258,34 @@ public partial class WorklogCalendarWindow
 
     private void ApplyWorklogs(WorklogCalendarLoadResult result)
     {
-        _worklogs = result.Worklogs;
+        _worklogs = ApplyConfirmedChanges(result.Worklogs, CurrentRange());
         _worklogIssues = result.DiscoveredIssues;
         _accountId = result.AccountId;
+    }
+
+    private IReadOnlyList<JiraWorklog> ApplyConfirmedChanges(IReadOnlyList<JiraWorklog> worklogs, WorklogCalendarRange range)
+    {
+        foreach (var change in _confirmedChanges.Where(change => change.Overlaps(range)))
+            worklogs = change.Apply(worklogs, range);
+        return worklogs;
+    }
+
+    private void ApplyConfirmedChange(ConfirmedCalendarWorklogChange change, JiraIssue? focus = null)
+    {
+        foreach (var range in _rangeCache.Keys.Where(change.Overlaps).ToArray())
+            _rangeCache.Remove(range);
+
+        var identity = (change.After ?? change.Before)!;
+        var index = _confirmedChanges.FindIndex(existing => existing.Matches(identity));
+        if (index >= 0)
+            _confirmedChanges[index] = _confirmedChanges[index].Then(change);
+        else
+            _confirmedChanges.Add(change);
+
+        _worklogs = change.Apply(_worklogs, CurrentRange());
+        if (focus is not null) ApplyFocusIssue(focus, refresh: false);
+        else if (!ApplyPendingFocus(refresh: false)) RenderScheduler();
+        _ = LoadRangeAsync(revalidatingChange: true);
     }
 
     private void ReportLoaded(WorklogCalendarLoadResult result)
@@ -920,7 +957,7 @@ public partial class WorklogCalendarWindow
         var span = Grid.GetRowSpan((Grid)edit.Block.Parent);
         if (!edit.Dragged)
         {
-            await ShowEditWorklogAsync(edit.Entry);
+            ShowEditWorklog(edit.Entry);
             FinishCalendarEdit();
             return;
         }
@@ -973,15 +1010,9 @@ public partial class WorklogCalendarWindow
 
             StatusText.Text = "Saving the changed worklog to Jira…";
             await _client.UpdateWorklogAsync(issueKey, current, started, seconds, _closed.Token);
-            InvalidateWorklogs();
             var updated = current with { Started = started, TimeSpentSeconds = seconds };
-            var updatedIssue = latest.Select(worklog => worklog.Id == updated.Id ? updated : worklog).ToList();
-            _worklogs = WorklogCalendarData.ReplaceIssueWorklogs(_worklogs, issueKey,
-                WorklogCalendarData.ForAccount(updatedIssue, _accountId));
-            RenderScheduler();
             _savingEdit = false;
-            if (ApplyPendingFocus()) return;
-            if (await RefreshAsync()) StatusText.Text = "Worklog updated in Jira.";
+            ApplyConfirmedChange(new(current, updated));
         }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested)
         {
@@ -1115,6 +1146,13 @@ public partial class WorklogCalendarWindow
         };
         dialog.ShowDialog();
         if (!dialog.WorklogSaved || dialog.SavedIssue is not { } saved) return;
+        if (dialog.SavedWorklog is { } worklog)
+        {
+            var author = _worklogs.FirstOrDefault(item => item.AuthorAccountId == _accountId)?.Author ?? "You";
+            ApplyConfirmedChange(new(null, worklog with { Author = author, AuthorAccountId = _accountId }), saved);
+            return;
+        }
+
         InvalidateWorklogs();
         if (!_issue.Key.Equals(saved.Key, StringComparison.OrdinalIgnoreCase))
             FocusIssue(saved);
@@ -1122,28 +1160,23 @@ public partial class WorklogCalendarWindow
             await RefreshAsync();
     }
 
-    private async Task ShowEditWorklogAsync(CalendarEntry entry)
+    private void ShowEditWorklog(CalendarEntry entry)
     {
         var worklog = _worklogs.FirstOrDefault(w => w.Id == entry.Id && w.IssueKey == entry.IssueKey);
         if (worklog is null) return;
         var issue = CalendarTickets().FirstOrDefault(i => i.Key.Equals(entry.IssueKey, StringComparison.OrdinalIgnoreCase))
             ?? new JiraIssue(entry.IssueKey, entry.IssueKey, null, "", "", "");
         _savingEdit = true;
-        var saved = false;
+        var dialog = new AddWorklogWindow([issue], issue, worklog.Started,
+            TimeSpan.FromSeconds(worklog.TimeSpentSeconds), _client, worklog) { Owner = this };
         try
         {
-            var dialog = new AddWorklogWindow([issue], issue, worklog.Started,
-                TimeSpan.FromSeconds(worklog.TimeSpentSeconds), _client, worklog) { Owner = this };
             dialog.ShowDialog();
-            saved = dialog.WorklogSaved || dialog.WorklogDeleted;
         }
         finally { _savingEdit = false; }
-        StatusText.Text = $"{_worklogs.Count} Jira worklog(s) loaded";
-        if (saved)
-        {
-            InvalidateWorklogs();
-            await RefreshAsync();
-        }
+        if (dialog.WorklogDeleted || dialog.SavedWorklog is not null)
+            ApplyConfirmedChange(new(worklog, dialog.SavedWorklog));
+        else StatusText.Text = $"{_worklogs.Count} Jira worklog(s) loaded";
     }
 
     private string EntryTooltip(CalendarEntry entry) =>
@@ -1234,11 +1267,11 @@ public partial class WorklogCalendarWindow
         return Math.Max(60, (int)Math.Round((end.ToUniversalTime() - started.ToUniversalTime()).TotalSeconds));
     }
 
-    private bool ApplyPendingFocus()
+    private bool ApplyPendingFocus(bool refresh = true)
     {
         if (_pendingFocusIssue is not { } pending) return false;
         _pendingFocusIssue = null;
-        ApplyFocusIssue(pending);
+        ApplyFocusIssue(pending, refresh);
         return true;
     }
 
