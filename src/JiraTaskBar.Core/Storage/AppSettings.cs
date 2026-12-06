@@ -6,6 +6,7 @@ public enum DockEdge { Floating, Left, Top, Right, Bottom }
 public enum TicketGrouping { None, Priority, Type, Project }
 public enum TicketSort { Priority, ResolutionSla, Number }
 public sealed record WorklogTypeColor(string Project, string IssueType, string Color);
+public sealed record TicketFolderApp(string Name, string ExecutablePath);
 
 public enum ShortSessionMode
 {
@@ -33,6 +34,8 @@ public sealed class AppSettings
 
     public string Jql { get; set; } = DefaultJql;
     public Dictionary<string, string[]> AdditionalTicketKeysBySite { get; set; } = new(StringComparer.Ordinal);
+    public string? TicketFolderRoot { get; set; }
+    public List<TicketFolderApp> TicketFolderApps { get; set; } = [];
     public int RefreshMinutes { get; set; } = 5;
     public ShortSessionMode ShortSessions { get; set; } = ShortSessionMode.RoundUpToMinute;
     /// <summary>Prompt to exclude time away (lock/sleep) when the gap is at least this long. 0 disables.</summary>

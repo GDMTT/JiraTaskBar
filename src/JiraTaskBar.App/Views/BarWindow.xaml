@@ -86,6 +86,17 @@
                             <MenuItem Header="View time calendar…" Command="{Binding CalendarCommand}" />
                             <Separator />
                             <MenuItem Header="Open in Jira" Command="{Binding OpenInBrowserCommand}" />
+                            <MenuItem Header="Open folder in Explorer" Command="{Binding OpenFolderInExplorerCommand}"
+                                      Visibility="{Binding HasTicketFolder, Converter={StaticResource BoolToVisibility}}" />
+                            <MenuItem Header="Open folder with" ItemsSource="{Binding TicketFolderActions}"
+                                      Visibility="{Binding HasTicketFolderApps, Converter={StaticResource BoolToVisibility}}">
+                                <MenuItem.ItemContainerStyle>
+                                    <Style TargetType="MenuItem" BasedOn="{StaticResource {x:Type MenuItem}}">
+                                        <Setter Property="Header" Value="{Binding Name}" />
+                                        <Setter Property="Command" Value="{Binding Command}" />
+                                    </Style>
+                                </MenuItem.ItemContainerStyle>
+                            </MenuItem>
                         </ContextMenu>
                     </ui:Button.ContextMenu>
                     <ui:Button.ToolTip>
@@ -165,8 +176,8 @@
             <ui:Button Content="{Binding FilterLabel}" ToolTip="{Binding FilterTooltip}" Click="Filter_Click"
                        Appearance="Transparent" Padding="3" MinWidth="0" MinHeight="0" FontSize="10" />
             <ui:SymbolIcon x:Name="RefreshWarning" Symbol="Warning24" Foreground="#F5A623" FontSize="16" Margin="3,0"
-                           VerticalAlignment="Center" Focusable="True" ToolTip="{Binding StatusMessage}"
-                           AutomationProperties.Name="{Binding StatusMessage}">
+                           VerticalAlignment="Center" Focusable="True" ToolTip="{Binding DisplayStatusMessage}"
+                           AutomationProperties.Name="{Binding DisplayStatusMessage}">
                 <ui:SymbolIcon.Style>
                     <Style TargetType="ui:SymbolIcon">
                         <Setter Property="Visibility" Value="Collapsed" />
