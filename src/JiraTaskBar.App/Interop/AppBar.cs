@@ -20,6 +20,12 @@ internal sealed class AppBar : IDisposable
     private IntPtr _monitor;
     private double _thicknessDip;
     private bool _fullscreenAppOpen;
+    private RECT? _reservedBounds;
+    private DispatcherOperation? _shellUpdate;
+    private ShellUpdate _pendingShellUpdates;
+
+    [Flags]
+    private enum ShellUpdate { Position = 1, Monitor = 2, Activation = 4, WindowPosition = 8 }
 
     public AppBar(Window window)
     {
@@ -33,12 +39,12 @@ internal sealed class AppBar : IDisposable
 
     private IntPtr Hwnd => new WindowInteropHelper(_window).Handle;
 
-    public void Dock(DockEdge edge, IntPtr monitor, double thicknessDip)
+    public bool Dock(DockEdge edge, IntPtr monitor, double thicknessDip)
     {
         if (edge == DockEdge.Floating)
         {
             Undock();
-            return;
+            return true;
         }
 
         EnsureHook();
@@ -46,23 +52,29 @@ internal sealed class AppBar : IDisposable
         {
             var data = NewData();
             data.uCallbackMessage = _callbackMessage;
-            SHAppBarMessage(ABM_NEW, ref data);
+            if (SHAppBarMessage(ABM_NEW, ref data) == UIntPtr.Zero) return false;
             _registered = true;
         }
 
+        if (Edge != edge || _monitor != monitor) _reservedBounds = null;
         Edge = edge;
         _monitor = monitor;
         _thicknessDip = thicknessDip;
         UpdatePosition();
+        return true;
     }
 
     public void Undock()
     {
         if (!_registered) return;
-        var data = NewData();
-        SHAppBarMessage(ABM_REMOVE, ref data);
         _registered = false;
         Edge = DockEdge.Floating;
+        _reservedBounds = null;
+        _pendingShellUpdates = 0;
+        _shellUpdate?.Abort();
+        _shellUpdate = null;
+        var data = NewData();
+        SHAppBarMessage(ABM_REMOVE, ref data);
     }
 
     public void Resize(double thicknessDip)
@@ -112,11 +124,20 @@ internal sealed class AppBar : IDisposable
             case DockEdge.Top: data.rc.Bottom = data.rc.Top + px; break;
             default: data.rc.Top = data.rc.Bottom - px; break;
         }
-        SHAppBarMessage(ABM_SETPOS, ref data);
+        if (_reservedBounds is not { } reserved || !SameBounds(reserved, data.rc))
+        {
+            if (SHAppBarMessage(ABM_SETPOS, ref data) != UIntPtr.Zero) _reservedBounds = data.rc;
+        }
 
-        SetWindowPos(Hwnd, _fullscreenAppOpen ? HWND_NOTOPMOST : HWND_TOPMOST,
-            data.rc.Left, data.rc.Top, data.rc.Width, data.rc.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (!GetWindowRect(Hwnd, out var current) || !SameBounds(current, data.rc))
+        {
+            SetWindowPos(Hwnd, _fullscreenAppOpen ? HWND_NOTOPMOST : HWND_TOPMOST,
+                data.rc.Left, data.rc.Top, data.rc.Width, data.rc.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
     }
+
+    private static bool SameBounds(RECT a, RECT b) =>
+        a.Left == b.Left && a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom;
 
     private APPBARDATA NewData() => new() { cbSize = Marshal.SizeOf<APPBARDATA>(), hWnd = Hwnd };
 
@@ -136,7 +157,7 @@ internal sealed class AppBar : IDisposable
             switch (wParam.ToInt32())
             {
                 case ABN_POSCHANGED:
-                    UpdatePosition();
+                    QueueShellUpdate(ShellUpdate.Position);
                     break;
                 case ABN_FULLSCREENAPP:
                     // Step out of the way of full-screen apps (videos, presentations).
@@ -149,25 +170,49 @@ internal sealed class AppBar : IDisposable
         }
         else if (msg == WM_ACTIVATE)
         {
+            QueueShellUpdate(ShellUpdate.Activation);
+        }
+        else if (msg == WM_WINDOWPOSCHANGED)
+        {
+            QueueShellUpdate(ShellUpdate.WindowPosition);
+        }
+        else if (msg is WM_DISPLAYCHANGE or WM_DPICHANGED or WM_SETTINGCHANGE)
+        {
+            QueueShellUpdate(ShellUpdate.Monitor | ShellUpdate.Position);
+        }
+        return IntPtr.Zero;
+    }
+
+    private void QueueShellUpdate(ShellUpdate update)
+    {
+        // Explorer can be waiting for this window procedure to return. Call back after it returns.
+        _pendingShellUpdates |= update;
+        _shellUpdate ??= _window.Dispatcher.InvokeAsync(FlushShellUpdates, DispatcherPriority.Background);
+    }
+
+    private void FlushShellUpdates()
+    {
+        var updates = _pendingShellUpdates;
+        _pendingShellUpdates = 0;
+        _shellUpdate = null;
+        if (!_registered) return;
+
+        if (updates.HasFlag(ShellUpdate.Monitor))
+        {
+            if (!MonitorInfo.All().Any(m => m.Handle == _monitor))
+                _monitor = MonitorFromWindow(Hwnd, MONITOR_DEFAULTTONEAREST);
+        }
+        if (updates.HasFlag(ShellUpdate.Position)) UpdatePosition();
+        if (updates.HasFlag(ShellUpdate.Activation))
+        {
             var data = NewData();
             SHAppBarMessage(ABM_ACTIVATE, ref data);
         }
-        else if (msg == WM_WINDOWPOSCHANGED)
+        if (updates.HasFlag(ShellUpdate.WindowPosition))
         {
             var data = NewData();
             SHAppBarMessage(ABM_WINDOWPOSCHANGED, ref data);
         }
-        else if (msg is WM_DISPLAYCHANGE or WM_DPICHANGED or WM_SETTINGCHANGE)
-        {
-            // Monitor layout or scaling changed: recompute after WPF has processed the change.
-            _window.Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
-            {
-                if (!MonitorInfo.All().Any(m => m.Handle == _monitor))
-                    _monitor = MonitorFromWindow(Hwnd, MONITOR_DEFAULTTONEAREST);
-                UpdatePosition();
-            });
-        }
-        return IntPtr.Zero;
     }
 
     public void Dispose()

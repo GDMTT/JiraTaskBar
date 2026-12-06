@@ -71,23 +71,23 @@ public partial class BarWindow : Window
     /// <summary>Docks the bar to an edge of <paramref name="monitor"/>, or floats it there.</summary>
     public void ApplyDock(DockEdge edge, MonitorInfo monitor)
     {
-        if (edge == DockEdge.Floating)
+        if (edge != DockEdge.Floating && _app.ShellIntegrationEnabled)
         {
-            _appBar.Undock();
-            SetLayout(vertical: true);
-            SizeToContent = SizeToContent.Height;
-            Width = VerticalThickness;
-            MaxHeight = monitor.WorkArea.Height / monitor.Scale * 0.85;
-            SetRoundedCorners(true);
-            return;
+            var horizontal = edge is DockEdge.Top or DockEdge.Bottom;
+            SetLayout(vertical: !horizontal);
+            SizeToContent = SizeToContent.Manual;
+            MaxHeight = double.PositiveInfinity;
+            SetRoundedCorners(false);
+            if (_appBar.Dock(edge, monitor.Handle, horizontal ? HorizontalBarHeight : VerticalThickness)) return;
+            Log.Error("Windows could not register the bar at the requested screen edge");
         }
 
-        var horizontal = edge is DockEdge.Top or DockEdge.Bottom;
-        SetLayout(vertical: !horizontal);
-        SizeToContent = SizeToContent.Manual;
-        MaxHeight = double.PositiveInfinity;
-        SetRoundedCorners(false);
-        _appBar.Dock(edge, monitor.Handle, horizontal ? HorizontalBarHeight : VerticalThickness);
+        _appBar.Undock();
+        SetLayout(vertical: true);
+        SizeToContent = SizeToContent.Height;
+        Width = VerticalThickness;
+        MaxHeight = monitor.WorkArea.Height / monitor.Scale * 0.85;
+        SetRoundedCorners(true);
     }
 
     /// <summary>Moves a floating bar to a physical-pixel position, keeping it on screen.</summary>
@@ -242,7 +242,7 @@ public partial class BarWindow : Window
 
         SetWindowPos(Hwnd, IntPtr.Zero, _dragStartWindow.Left + dx, _dragStartWindow.Top + dy, 0, 0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        UpdateSnapPreview(cursor);
+        if (_app.ShellIntegrationEnabled) UpdateSnapPreview(cursor);
     }
 
     private void Grip_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)

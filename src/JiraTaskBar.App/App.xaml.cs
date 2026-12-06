@@ -43,7 +43,7 @@ public partial class App : Application
         {
             _launchActivation = new LaunchActivation(() => _controller?.ShowBar(activate: true));
             ApplySystemTheme();
-            _controller = new AppController(this);
+            _controller = new AppController(this, shellIntegrationEnabled: !e.Args.Contains("--no-shell-integration", StringComparer.Ordinal));
             await _controller.StartAsync();
         }
         catch (Exception ex)

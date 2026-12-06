@@ -52,9 +52,12 @@ public sealed class AppController : IDisposable
     private bool _contextHistoryVersionWarningLogged;
     private StoredCredentials? _credentials;
 
-    public AppController(Application app)
+    public AppController(Application app) : this(app, shellIntegrationEnabled: true) { }
+
+    internal AppController(Application app, bool shellIntegrationEnabled)
     {
         _app = app;
+        ShellIntegrationEnabled = shellIntegrationEnabled;
         Settings = _settingsStore.Load() ?? new AppSettings();
         _credentials = LoadCredentials();
         Tracker = new TimeTracker(new JsonFileStore<TrackerState>(AppPaths.File("state.json")), TimeProvider.System);
@@ -108,12 +111,14 @@ public sealed class AppController : IDisposable
 
     public bool IsExiting { get; private set; }
 
+    internal bool ShellIntegrationEnabled { get; }
     internal bool CanHideBar => _tray?.IsCreated == true;
 
     public async Task StartAsync()
     {
         Log.Info("Starting Jira TaskBar");
         _bar = new BarWindow(Bar, this);
+        if (!ShellIntegrationEnabled) _bar.Title = "Jira TaskBar (docking and tray disabled)";
         _bar.Show();
 
         // Paint the window before calling Explorer for docking or tray registration.
@@ -123,6 +128,8 @@ public sealed class AppController : IDisposable
         Log.Info("Bar window shown; restoring saved dock position");
         RestoreDock();
         ApplyDisplaySettings();
+        if (!ShellIntegrationEnabled)
+            Log.Info("Running without Windows docking or tray integration");
         PurgeLeftovers();
         if (TrySite() is null && !ShowSettingsDialog(firstRun: true))
         {
@@ -133,7 +140,8 @@ public sealed class AppController : IDisposable
 
         Connect();
         ApplyDisplaySettings();
-        _ = _app.Dispatcher.InvokeAsync(TryRegisterTray, DispatcherPriority.Background);
+        if (ShellIntegrationEnabled)
+            _ = _app.Dispatcher.InvokeAsync(TryRegisterTray, DispatcherPriority.Background);
 
         await ResolveRecoveryAsync();
         if (IsExiting) return;
@@ -615,19 +623,19 @@ public sealed class AppController : IDisposable
         if (_bar is null) return;
         var monitor = MonitorInfo.ByDeviceOrPrimary(Settings.MonitorDevice);
         _bar.ApplyDock(Settings.Dock, monitor);
-        if (Settings.Dock == DockEdge.Floating)
+        if (_bar.DockEdge == DockEdge.Floating)
             _bar.PlaceFloating((int?)Settings.FloatLeft, (int?)Settings.FloatTop, monitor);
     }
 
     public void SetDock(DockEdge edge, MonitorInfo monitor)
     {
-        if (_bar is null) return;
+        if (_bar is null || !ShellIntegrationEnabled) return;
         _bar.ApplyDock(edge, monitor);
-        if (edge == DockEdge.Floating)
+        if (_bar.DockEdge == DockEdge.Floating)
         {
             var sameMonitor = string.Equals(Settings.MonitorDevice, monitor.Device, StringComparison.OrdinalIgnoreCase);
             _bar.PlaceFloating(sameMonitor ? (int?)Settings.FloatLeft : null, sameMonitor ? (int?)Settings.FloatTop : null, monitor);
-            SaveFloatingPosition(monitor);
+            if (edge == DockEdge.Floating) SaveFloatingPosition(monitor);
             return;
         }
         Settings.Dock = edge;
@@ -637,7 +645,7 @@ public sealed class AppController : IDisposable
 
     public void SaveFloatingPosition(MonitorInfo monitor)
     {
-        if (_bar is null) return;
+        if (_bar is null || !ShellIntegrationEnabled) return;
         var (x, y) = _bar.PhysicalPosition();
         Settings.Dock = DockEdge.Floating;
         Settings.MonitorDevice = monitor.Device;
@@ -667,6 +675,7 @@ public sealed class AppController : IDisposable
         menu.Items.Add(Item("Context switching…", null, OpenContextReport));
 
         var dock = Item("Dock", SymbolRegular.PanelLeft24, null);
+        dock.IsEnabled = ShellIntegrationEnabled;
         foreach (var edge in Enum.GetValues<DockEdge>())
         {
             var label = edge == DockEdge.Floating ? "Floating" : $"{edge} edge";

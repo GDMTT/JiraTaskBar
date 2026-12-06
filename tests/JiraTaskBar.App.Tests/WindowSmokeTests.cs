@@ -45,6 +45,18 @@ public class WindowSmokeTests
             }
             Assert.False(LaunchActivation.TryShowRunningBar());
 
+            using (var recovery = new AppController(app, shellIntegrationEnabled: false))
+            {
+                var floating = new BarWindow(recovery.Bar, recovery);
+                floating.Show();
+                floating.ApplyDock(DockEdge.Top, MonitorInfo.Primary());
+                Assert.Equal(DockEdge.Floating, floating.DockEdge);
+                Assert.True(floating.ShowInTaskbar);
+                Assert.False(Assert.Single(recovery.BuildMenu().Items.OfType<MenuItem>(), item => Equals(item.Header, "Dock")).IsEnabled);
+                typeof(AppController).GetProperty(nameof(AppController.IsExiting))!.SetValue(recovery, true);
+                floating.Close();
+            }
+
             var controller = new AppController(app);
             var issue = new JiraIssue("SD-42", "Printer on fire", new JiraPriority("1", "1 - Critical", 1), "Waiting", "service_desk", "Incident");
 
