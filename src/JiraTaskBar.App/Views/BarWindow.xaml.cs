@@ -101,6 +101,7 @@ public partial class BarWindow : Window
     /// <summary>Hides the bar and releases any screen edge it reserved.</summary>
     public void HideBar()
     {
+        if (!_app.CanHideBar) return;
         _appBar.Undock();
         Hide();
     }
@@ -135,6 +136,7 @@ public partial class BarWindow : Window
 
         DockPanel.SetDock(Footer, vertical ? Dock.Bottom : Dock.Right);
         Footer.VerticalAlignment = VerticalAlignment.Center;
+        DockPanel.SetDock(RefreshWarning, vertical ? Dock.Top : Dock.Right);
 
         Scroller.VerticalScrollBarVisibility = vertical ? ScrollBarVisibility.Hidden : ScrollBarVisibility.Disabled;
         Scroller.HorizontalScrollBarVisibility = vertical ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Hidden;

@@ -20,13 +20,14 @@ public sealed partial class BarViewModel : ObservableObject
     private IJiraClient? _slaOwner;
     private long _lastRebuildMinute = long.MinValue;
     private bool _refreshRequested;
+    private bool _hasRefreshed;
 
     public BarViewModel(AppController app)
     {
         _app = app;
         _folderInitializer = new((root, key) => TicketFolders.EnsureFolder(root, key),
             warning => TicketFolderWarning = warning);
-        Tickets.CollectionChanged += (_, _) => OnPropertyChanged(nameof(IsEmpty));
+        Tickets.CollectionChanged += (_, _) => OnPropertyChanged(nameof(ShowEmptyText));
     }
 
     public ObservableCollection<TicketViewModel> Tickets { get; } = [];
@@ -50,8 +51,6 @@ public sealed partial class BarViewModel : ObservableObject
         Tick();
     }
 
-    public bool IsEmpty => Tickets.Count == 0;
-
     [ObservableProperty]
     private Orientation _orientation = Orientation.Vertical;
 
@@ -64,30 +63,32 @@ public sealed partial class BarViewModel : ObservableObject
     private bool _isRefreshing;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(EmptyText))]
+    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(ShowEmptyText))]
     private string? _statusMessage;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(EmptyText))]
+    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(ShowEmptyText))]
     private string? _ticketFolderWarning;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(ShowEmptyText))]
+    private string? _trayWarning;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasPending), nameof(PendingTooltip))]
     private int _pendingWorklogs;
 
-    public string? DisplayStatusMessage => (StatusMessage, TicketFolderWarning) switch
-    {
-        ({ } status, { } folderWarning) => $"{status} {folderWarning}",
-        var (status, folderWarning) => status ?? folderWarning,
-    };
+    public string DisplayStatusMessage => string.Join(" ", new[] { StatusMessage, TrayWarning, TicketFolderWarning }.OfType<string>());
 
-    public bool HasStatus => !string.IsNullOrEmpty(DisplayStatusMessage);
+    public bool HasStatus => StatusMessage is not null || TrayWarning is not null || TicketFolderWarning is not null;
+
+    public bool ShowEmptyText => Tickets.Count == 0 && !HasStatus;
 
     public bool HasPending => PendingWorklogs > 0;
 
     public string PendingTooltip => $"{PendingWorklogs} worklog(s) not yet saved to Jira. Click for details.";
 
-    public string EmptyText => IsRefreshing ? "Loading…" : HasStatus ? "⚠ " + DisplayStatusMessage :
+    public string EmptyText => IsRefreshing || !_hasRefreshed ? "Loading tickets…" :
         Filter.IsActive ? "No tickets match your filters" : "No tickets match your query";
 
     internal void RequestRefresh()
@@ -135,10 +136,19 @@ public sealed partial class BarViewModel : ObservableObject
         catch (Exception ex)
         {
             Log.Error("Refresh failed", ex);
-            StatusMessage = ex is HttpRequestException ? "Can't reach Jira" : ex.Message;
+            if (ReferenceEquals(_app.Client, client))
+            {
+                StatusMessage = ex switch
+                {
+                    HttpRequestException => "Can't reach Jira. Check your connection and try again.",
+                    OperationCanceledException or JiraApiException { StatusCode: 408 or 504 } => "Jira took too long to respond. Try again.",
+                    _ => ex.Message,
+                };
+            }
         }
         finally
         {
+            _hasRefreshed = true;
             IsRefreshing = false;
             PendingWorklogs = _app.Worklogs.PendingCount;
             if (_refreshRequested)
