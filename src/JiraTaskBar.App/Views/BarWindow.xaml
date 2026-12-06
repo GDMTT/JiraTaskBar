@@ -15,7 +15,7 @@
         Foreground="{DynamicResource TextFillColorPrimaryBrush}"
         BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
         BorderThickness="1"
-        AllowDrop="True" DragOver="BrowserTicket_DragOver" Drop="BrowserTicket_Drop"
+        AllowDrop="True" DragOver="QueueTicket_DragOver" Drop="QueueTicket_Drop"
         UseLayoutRounding="True">
 
     <Window.Resources>
