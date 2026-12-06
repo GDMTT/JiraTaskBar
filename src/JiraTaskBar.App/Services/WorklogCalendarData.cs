@@ -18,8 +18,10 @@ internal sealed record ConfirmedCalendarWorklogChange(JiraWorklog? Before, JiraW
 
     public string IssueKey => Identity.IssueKey;
 
-    public bool Matches(JiraWorklog worklog) => worklog.Id == Identity.Id &&
-        worklog.IssueKey.Equals(IssueKey, StringComparison.OrdinalIgnoreCase);
+    public bool Matches(JiraWorklog worklog) => Matches(worklog.IssueKey, worklog.Id);
+
+    public bool Matches(string issueKey, string id) => id == Identity.Id &&
+        issueKey.Equals(IssueKey, StringComparison.OrdinalIgnoreCase);
 
     public bool Overlaps(WorklogCalendarRange range) => IsInRange(Before, range) || IsInRange(After, range) ||
         EarlierVersions.Any(worklog => IsInRange(worklog, range));
@@ -44,7 +46,16 @@ internal sealed record ConfirmedCalendarWorklogChange(JiraWorklog? Before, JiraW
             return loaded is null && IsContainedInRange(Before, range) &&
                 EarlierVersions.All(previous => IsContainedInRange(previous, range));
         // For a move out of this range, verify the new entry when loading its destination range.
-        if (!IsInRange(After, range) || loaded is null) return false;
+        return IsInRange(After, range) && IsReflectedBy(loaded);
+    }
+
+    public bool IsReflectedByIssueHistory(IReadOnlyList<JiraWorklog> worklogs) =>
+        IsReflectedBy(worklogs.FirstOrDefault(Matches));
+
+    private bool IsReflectedBy(JiraWorklog? loaded)
+    {
+        if (After is null) return loaded is null;
+        if (loaded is null) return false;
         // A complete read can also show a later edit or server-normalized values.
         return SameVersion(loaded, After) || !SameVersion(loaded, Before) &&
             !EarlierVersions.Any(previous => SameVersion(loaded, previous));

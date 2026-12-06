@@ -1001,9 +1001,16 @@ public partial class WorklogCalendarWindow
                     entry.Comment, StringComparison.Ordinal))
             {
                 InvalidateWorklogs();
-                _worklogs = WorklogCalendarData.ReplaceIssueWorklogs(_worklogs, issueKey,
-                    WorklogCalendarData.ForAccount(latest, _accountId));
-                StatusText.Text = "This worklog changed in Jira. The calendar was refreshed without overwriting it.";
+                var issueHistory = WorklogCalendarData.ForAccount(latest, _accountId);
+                if (_accountId is not null)
+                    _confirmedChanges.RemoveAll(change => change.IssueKey.Equals(issueKey, StringComparison.OrdinalIgnoreCase) &&
+                        change.IsReflectedByIssueHistory(issueHistory));
+                var history = WorklogCalendarData.ReplaceIssueWorklogs(_worklogs, issueKey, issueHistory);
+                _worklogs = ApplyConfirmedChanges(history, CurrentRange());
+                var hasConfirmedEdit = _confirmedChanges.Any(change => change.Matches(issueKey, entry.Id));
+                StatusText.Text = hasConfirmedEdit
+                    ? "Jira did not confirm the current version. Your last saved change is shown. Refresh before editing again."
+                    : "This worklog changed in Jira. The calendar was refreshed without overwriting it.";
                 RenderScheduler();
                 return;
             }

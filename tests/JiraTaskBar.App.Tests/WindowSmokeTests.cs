@@ -1036,13 +1036,7 @@ public class WindowSmokeTests
             Assert.Equal("Total: 15:00", total.Text);
             var previousRangeReads = client.RangeReads;
             client.ReadRange = (_, _) => rangeRead.Task;
-            var grid = CalendarField<Grid>(calendar, "_timeGrid");
-            var overlay = Assert.Single(grid.Children.OfType<Grid>());
-            var saved = overlay.Children.OfType<Grid>().SelectMany(host => host.Children.OfType<Border>())
-                .Single(block => block.ToolTip is string tooltip && tooltip.Contains("Saved in Jira", StringComparison.Ordinal));
-
-            var edit = (Task)typeof(WorklogCalendarWindow).GetMethod("SaveCalendarEditAsync",
-                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(calendar, [saved.Tag, started, 1800])!;
+            var edit = ResizeSavedWorklog(1800);
             Assert.True(edit.IsCompletedSuccessfully);
             Assert.Equal(1800, client.UpdatedSeconds);
             Assert.Equal(previousRangeReads + 1, client.RangeReads);
@@ -1054,16 +1048,35 @@ public class WindowSmokeTests
             calendar.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
             Assert.Equal("Total: 35:00", total.Text);
 
-            // Once Jira returns a different complete authoritative version, it can replace the overlay.
+            // A second edit preflight can also see an earlier version. Preserve the visible edit
+            // without issuing another write, even when the response includes the full issue history.
             client.ReadRange = null;
+            client.Worklogs = [original];
+            client.UpdatedWorklog = null;
+            ResizeSavedWorklog(1200).GetAwaiter().GetResult();
+            Assert.Null(client.UpdatedWorklog);
+            Assert.Equal("Total: 35:00", total.Text);
+
+            // A genuinely different version should replace the overlay, without another write.
             client.Worklogs = [original with { TimeSpentSeconds = 2400 }];
-            Assert.True(calendar.RefreshAsync().GetAwaiter().GetResult());
+            ResizeSavedWorklog(1200).GetAwaiter().GetResult();
+            Assert.Null(client.UpdatedWorklog);
             Assert.Equal("Total: 45:00", total.Text);
         }
         finally
         {
             rangeRead.TrySetCanceled();
             calendar.Close();
+        }
+
+        Task ResizeSavedWorklog(int seconds)
+        {
+            var grid = CalendarField<Grid>(calendar, "_timeGrid");
+            var overlay = Assert.Single(grid.Children.OfType<Grid>());
+            var saved = overlay.Children.OfType<Grid>().SelectMany(host => host.Children.OfType<Border>())
+                .Single(block => block.ToolTip is string tooltip && tooltip.Contains("Saved in Jira", StringComparison.Ordinal));
+            return (Task)typeof(WorklogCalendarWindow).GetMethod("SaveCalendarEditAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(calendar, [saved.Tag, started, seconds])!;
         }
     }
 
