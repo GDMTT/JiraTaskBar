@@ -12,6 +12,7 @@ namespace JiraTaskBar.App.ViewModels;
 public sealed partial class BarViewModel : ObservableObject
 {
     private readonly AppController _app;
+    private readonly TicketFolderInitializer _folderInitializer;
     private readonly Dictionary<string, TicketViewModel> _byKey = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyList<JiraIssue> _lastIssues = [];
     private int _pinnedCount;
@@ -22,6 +23,8 @@ public sealed partial class BarViewModel : ObservableObject
     public BarViewModel(AppController app)
     {
         _app = app;
+        _folderInitializer = new((root, key) => TicketFolders.EnsureFolder(root, key),
+            warning => TicketFolderWarning = warning);
         Tickets.CollectionChanged += (_, _) => OnPropertyChanged(nameof(IsEmpty));
     }
 
@@ -60,20 +63,30 @@ public sealed partial class BarViewModel : ObservableObject
     private bool _isRefreshing;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasStatus), nameof(EmptyText))]
+    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(EmptyText))]
     private string? _statusMessage;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DisplayStatusMessage), nameof(HasStatus), nameof(EmptyText))]
+    private string? _ticketFolderWarning;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasPending), nameof(PendingTooltip))]
     private int _pendingWorklogs;
 
-    public bool HasStatus => !string.IsNullOrEmpty(StatusMessage);
+    public string? DisplayStatusMessage => (StatusMessage, TicketFolderWarning) switch
+    {
+        ({ } status, { } folderWarning) => $"{status} {folderWarning}",
+        var (status, folderWarning) => status ?? folderWarning,
+    };
+
+    public bool HasStatus => !string.IsNullOrEmpty(DisplayStatusMessage);
 
     public bool HasPending => PendingWorklogs > 0;
 
     public string PendingTooltip => $"{PendingWorklogs} worklog(s) not yet saved to Jira. Click for details.";
 
-    public string EmptyText => IsRefreshing ? "Loading…" : HasStatus ? "⚠ " + StatusMessage :
+    public string EmptyText => IsRefreshing ? "Loading…" : HasStatus ? "⚠ " + DisplayStatusMessage :
         Filter.IsActive ? "No tickets match your filters" : "No tickets match your query";
 
     internal void RequestRefresh()
@@ -111,12 +124,8 @@ public sealed partial class BarViewModel : ObservableObject
             _app.ReportAuthSuccess();
             StatusMessage = warning;
             Rebuild();
-            var settings = _app.Settings;
-            var folders = _app.EnsurePinnedTicketFoldersAsync(issues.Take(pinnedCount));
-            await Task.WhenAll(_app.Worklogs.RetryPendingAsync(), LoadSlasAsync(client, issues), folders);
-            if (ReferenceEquals(_app.Client, client) && ReferenceEquals(_app.Settings, settings) &&
-                await folders is { } folderWarning)
-                StatusMessage = warning is null ? folderWarning : $"{warning} {folderWarning}";
+            _ = _folderInitializer.QueueAsync(_app.Settings.TicketFolderRoot, issues.Take(pinnedCount).Select(issue => issue.Key));
+            await Task.WhenAll(_app.Worklogs.RetryPendingAsync(), LoadSlasAsync(client, issues));
         }
         catch (JiraApiException ex) when (ex.StatusCode == 401)
         {
@@ -216,6 +225,7 @@ public sealed partial class BarViewModel : ObservableObject
     /// <summary>Refreshes commands whose availability depends on the Jira connection.</summary>
     public void RefreshConnectionState()
     {
+        _ = _folderInitializer.QueueAsync(null, []);
         foreach (var t in Tickets) t.RefreshConnectionState();
     }
 
