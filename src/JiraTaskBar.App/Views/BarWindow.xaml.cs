@@ -41,7 +41,6 @@ public partial class BarWindow : Window
         _app = app;
         DataContext = vm;
         _appBar = new AppBar(this);
-        SourceInitialized += (_, _) => HideFromAltTab();
         SizeChanged += (_, _) =>
         {
             // A floating bar grows as tickets load; keep it fully on screen.
@@ -146,12 +145,6 @@ public partial class BarWindow : Window
     {
         var preference = round ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
         DwmSetWindowAttribute(Hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref preference, sizeof(int));
-    }
-
-    private void HideFromAltTab()
-    {
-        var style = GetWindowLongPtr(Hwnd, GWL_EXSTYLE).ToInt64();
-        SetWindowLongPtr(Hwnd, GWL_EXSTYLE, new IntPtr(style | WS_EX_TOOLWINDOW));
     }
 
     private void Ticket_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)

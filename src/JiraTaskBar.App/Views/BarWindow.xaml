@@ -7,7 +7,7 @@
         Title="Jira TaskBar"
         WindowStyle="None"
         ResizeMode="NoResize"
-        ShowInTaskbar="False"
+        ShowInTaskbar="True"
         Topmost="True"
         SizeToContent="Height"
         Width="148"

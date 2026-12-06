@@ -1,5 +1,6 @@
 ﻿using System.Windows;
 using System.Windows.Threading;
+using JiraTaskBar.App.Interop;
 using JiraTaskBar.App.Services;
 using Wpf.Ui.Appearance;
 
@@ -8,6 +9,7 @@ namespace JiraTaskBar.App;
 public partial class App : Application
 {
     private Mutex? _singleInstance;
+    private LaunchActivation? _launchActivation;
     private AppController? _controller;
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -26,21 +28,36 @@ public partial class App : Application
         _singleInstance = new Mutex(true, @"Local\JiraTaskBar.SingleInstance", out var isFirst);
         if (!isFirst)
         {
-            MessageBox.Show("Jira TaskBar is already running. Look for it in the system tray.", "Jira TaskBar",
-                MessageBoxButton.OK, MessageBoxImage.Information);
+            if (!LaunchActivation.TryShowRunningBar())
+            {
+                MessageBox.Show("Jira TaskBar is already running, but its window could not be opened. " +
+                    "If you can't see the bar, end JiraTaskBar in Task Manager and launch it again.", "Jira TaskBar",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }
             Shutdown();
             return;
         }
 
         DispatcherUnhandledException += OnUnhandledException;
-        ApplySystemTheme();
-
-        _controller = new AppController(this);
-        await _controller.StartAsync();
+        try
+        {
+            _launchActivation = new LaunchActivation(() => _controller?.ShowBar(activate: true));
+            ApplySystemTheme();
+            _controller = new AppController(this);
+            await _controller.StartAsync();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Jira TaskBar startup failed", ex);
+            MessageBox.Show("Jira TaskBar could not finish starting. See log.txt in the Jira TaskBar data folder for details.",
+                "Jira TaskBar", MessageBoxButton.OK, MessageBoxImage.Error);
+            Shutdown(1);
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _launchActivation?.Dispose();
         _controller?.Dispose();
         _singleInstance?.Dispose();
         base.OnExit(e);

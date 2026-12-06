@@ -36,6 +36,15 @@ public class WindowSmokeTests
             app.Resources.Add("BoolToVisibility", new BooleanToVisibilityConverter());
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
+            var launchRequests = 0;
+            using (var activation = new LaunchActivation(() => launchRequests++))
+            {
+                Assert.True(LaunchActivation.TryShowRunningBar());
+                app.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                Assert.Equal(1, launchRequests);
+            }
+            Assert.False(LaunchActivation.TryShowRunningBar());
+
             var controller = new AppController(app);
             var issue = new JiraIssue("SD-42", "Printer on fire", new JiraPriority("1", "1 - Critical", 1), "Waiting", "service_desk", "Incident");
 
@@ -181,6 +190,7 @@ public class WindowSmokeTests
             bar.Close();
             bar.HideBar();
             Assert.True(bar.IsVisible);
+            Assert.True(bar.ShowInTaskbar);
 
             var settings = new SettingsWindow(new AppSettings
             {

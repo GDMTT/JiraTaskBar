@@ -113,16 +113,16 @@ public sealed class AppController : IDisposable
     public async Task StartAsync()
     {
         Log.Info("Starting Jira TaskBar");
-        _bar = new BarWindow(Bar, this) { Opacity = 0 };
+        _bar = new BarWindow(Bar, this);
         _bar.Show();
-        RestoreDock();
-        ApplyDisplaySettings();
-        _bar.Opacity = 1;
 
-        // Give WPF a chance to paint before initialization or a Jira request starts.
+        // Paint the window before calling Explorer for docking or tray registration.
         await Dispatcher.Yield(DispatcherPriority.Background);
         if (IsExiting) return;
 
+        Log.Info("Bar window shown; restoring saved dock position");
+        RestoreDock();
+        ApplyDisplaySettings();
         PurgeLeftovers();
         if (TrySite() is null && !ShowSettingsDialog(firstRun: true))
         {
@@ -724,12 +724,20 @@ public sealed class AppController : IDisposable
             NoLeftClickDelay = true,
         };
         tray.TrayLeftMouseUp += (_, _) => ToggleBarVisibility();
+        tray.TrayIcon.MessageWindow.TaskbarCreated += (_, _) =>
+            _ = _app.Dispatcher.InvokeAsync(() =>
+            {
+                // H.NotifyIcon tries to re-add the icon first when Explorer restarts.
+                if (!IsExiting && !tray.IsCreated)
+                    RetryTrayRegistration(new InvalidOperationException("Windows Explorer restarted without restoring the tray icon."));
+            }, DispatcherPriority.Background);
         return tray;
     }
 
     private void TryRegisterTray()
     {
         if (IsExiting) return;
+        if (!_trayRetry.IsEnabled) Log.Info("Registering the Windows tray icon");
 
         try
         {
@@ -745,6 +753,8 @@ public sealed class AppController : IDisposable
 
         _trayRetry.Stop();
         Bar.TrayWarning = null;
+        if (_bar is not null) _bar.ShowInTaskbar = false;
+        Log.Info("Windows tray icon available");
     }
 
     private void UpdateTrayStatus()
@@ -802,7 +812,8 @@ public sealed class AppController : IDisposable
 
         Log.Error("Could not register or update the Windows tray icon; will retry", error);
         Bar.TrayWarning = "Windows tray icon unavailable. Retrying…";
-        if (_bar is { IsVisible: false }) ToggleBarVisibility();
+        if (_bar is not null) _bar.ShowInTaskbar = true;
+        if (_bar is { IsVisible: false }) ShowBar();
         _trayRetry.Start();
     }
 
@@ -815,9 +826,17 @@ public sealed class AppController : IDisposable
         }
         else
         {
-            _bar.Show();
-            RestoreDock();
+            ShowBar();
         }
+    }
+
+    internal void ShowBar(bool activate = false)
+    {
+        if (IsExiting || _bar is null) return;
+        if (!_bar.IsVisible) _bar.Show();
+        if (_bar.WindowState == WindowState.Minimized) _bar.WindowState = WindowState.Normal;
+        RestoreDock();
+        if (activate) _bar.Activate();
     }
 
     private void OpenSettings() => OpenSettings(message: null);
