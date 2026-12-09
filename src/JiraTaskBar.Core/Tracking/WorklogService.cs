@@ -14,13 +14,23 @@ public static class WorklogPolicy
     }
 }
 
-public sealed record PendingWorklog(Guid Id, string Key, DateTimeOffset StartedUtc, int Seconds, string? LastError, int Attempts);
+public sealed record WorklogOwner(string Site, string Login, string? CloudId, bool IsDataCenter)
+{
+    public static WorklogOwner FromConnection(JiraConnection connection) =>
+        new(connection.SiteUrl.AbsoluteUri,
+            connection.IsDataCenter ? connection.Email : connection.Email.ToUpperInvariant(),
+            connection.CloudId is null ? null : JiraConnection.NormalizeCloudId(connection.CloudId),
+            connection.IsDataCenter);
+}
 
-/// <summary>Worklogs that failed to post, persisted so they are retried after a restart.</summary>
+public sealed record PendingWorklog(Guid Id, string Key, DateTimeOffset StartedUtc, int Seconds, string? LastError, int Attempts,
+    WorklogOwner? Owner = null, string? JiraAccountId = null, bool MayHavePosted = false, bool Staged = false);
+
+/// <summary>Durable worklogs awaiting delivery or confirmation.</summary>
 public sealed class WorklogQueue
 {
     private readonly JsonFileStore<List<PendingWorklog>> _store;
-    private readonly List<PendingWorklog> _items;
+    private List<PendingWorklog> _items;
     private readonly object _gate = new();
 
     public WorklogQueue(JsonFileStore<List<PendingWorklog>> store)
@@ -30,37 +40,57 @@ public sealed class WorklogQueue
     }
 
     public int Count { get { lock (_gate) return _items.Count; } }
-
     public IReadOnlyList<PendingWorklog> Snapshot() { lock (_gate) return _items.ToList(); }
+    public PendingWorklog? Find(Guid id) { lock (_gate) return _items.Find(item => item.Id == id); }
 
-    public void Enqueue(PendingWorklog item) { lock (_gate) { _items.Add(item); Save(); } }
-
-    public void Replace(PendingWorklog item)
+    public void Enqueue(PendingWorklog item)
     {
         lock (_gate)
         {
-            var i = _items.FindIndex(x => x.Id == item.Id);
-            if (i >= 0) { _items[i] = item; Save(); }
+            if (_items.All(pending => pending.Id != item.Id)) Save([.. _items, item]);
         }
     }
 
-    public void Remove(Guid id) { lock (_gate) { _items.RemoveAll(x => x.Id == id); Save(); } }
+    public bool Replace(PendingWorklog item)
+    {
+        lock (_gate)
+        {
+            var index = _items.FindIndex(pending => pending.Id == item.Id);
+            if (index < 0) return false;
+            List<PendingWorklog> updated = [.. _items];
+            updated[index] = item;
+            Save(updated);
+            return true;
+        }
+    }
 
-    private void Save() => _store.Save(_items);
+    public void Remove(Guid id)
+    {
+        lock (_gate)
+        {
+            if (_items.Any(item => item.Id == id)) Save(_items.Where(item => item.Id != id).ToList());
+        }
+    }
+
+    private void Save(List<PendingWorklog> updated)
+    {
+        _store.Save(updated);
+        _items = updated;
+    }
 }
 
 public enum WorklogOutcome { Posted, Skipped, Queued }
 
-/// <param name="IsAuthFailure">Jira rejected the credentials (401); the worklog was queued.</param>
+/// <param name="IsAuthFailure">Jira rejected the credentials (401); the worklog is still queued.</param>
 public sealed record WorklogResult(WorklogOutcome Outcome, int Seconds, string? Error = null, bool IsAuthFailure = false);
 
-/// <summary>Posts finished sessions as Jira worklogs, queueing failures for retry.</summary>
+/// <summary>Stages finished sessions locally and delivers them to the original Jira sign-in.</summary>
 public sealed class WorklogService
 {
     private readonly Func<IJiraClient?> _client;
     private readonly WorklogQueue _queue;
     private readonly Func<ShortSessionMode> _mode;
-    private readonly SemaphoreSlim _retryGate = new(1, 1);
+    private readonly SemaphoreSlim _deliveryGate = new(1, 1);
 
     public WorklogService(Func<IJiraClient?> client, WorklogQueue queue, Func<ShortSessionMode> mode)
     {
@@ -70,59 +100,145 @@ public sealed class WorklogService
     }
 
     public int PendingCount => _queue.Count;
-
     public IReadOnlyList<PendingWorklog> Pending => _queue.Snapshot();
+    public WorklogOwner? CurrentOwner => _client() is { } client ? WorklogOwner.FromConnection(client.Connection) : null;
 
     public event EventHandler? QueueChanged;
 
-    public async Task<WorklogResult> LogAsync(CompletedSession session, CancellationToken ct = default)
-    {
-        if (WorklogPolicy.SecondsToLog(session.Duration, _mode()) is not { } seconds)
-            return new WorklogResult(WorklogOutcome.Skipped, 0);
+    internal bool IsStaged(Guid id) => _queue.Find(id)?.Staged == true;
 
+    internal void Stage(CompletedSession session) => Enqueue(session, staged: true);
+
+    internal void ReleaseStaged(Guid? id = null)
+    {
+        foreach (var item in _queue.Snapshot())
+        {
+            if (item.Staged && (id is null || item.Id == id))
+                _queue.Replace(item with { Staged = false });
+        }
+    }
+
+    private void Enqueue(CompletedSession session, bool staged)
+    {
+        if (WorklogPolicy.SecondsToLog(session.Duration, _mode()) is { } seconds)
+            _queue.Enqueue(new PendingWorklog(session.Id, session.Key, session.StartedUtc, seconds, null, 0,
+                session.Owner, Staged: staged));
+    }
+
+    public Task<WorklogResult> LogAsync(CompletedSession session, CancellationToken ct = default)
+    {
+        if (session.Id == Guid.Empty)
+            session = session with { Id = Guid.NewGuid(), Owner = session.Owner ?? CurrentOwner };
+        Enqueue(session, staged: false);
+        return DeliverAsync(session.Id, ct);
+    }
+
+    public async Task<WorklogResult> DeliverAsync(Guid id, CancellationToken ct = default)
+    {
+        await _deliveryGate.WaitAsync(ct);
         try
         {
-            var client = _client() ?? throw new InvalidOperationException("Not connected to Jira.");
-            await client.AddWorklogAsync(session.Key, session.StartedUtc.ToLocalTime(), seconds, null, ct);
-            return new WorklogResult(WorklogOutcome.Posted, seconds);
+            return await DeliverCoreAsync(id, ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        finally
         {
-            _queue.Enqueue(new PendingWorklog(Guid.NewGuid(), session.Key, session.StartedUtc, seconds, ex.Message, 1));
+            _deliveryGate.Release();
             QueueChanged?.Invoke(this, EventArgs.Empty);
-            return new WorklogResult(WorklogOutcome.Queued, seconds, ex.Message, ex is JiraApiException { StatusCode: 401 });
         }
     }
 
     /// <returns>The number of worklogs still pending.</returns>
     public async Task<int> RetryPendingAsync(CancellationToken ct = default)
     {
-        if (_queue.Count == 0) return 0;
-        await _retryGate.WaitAsync(ct);
+        var owner = CurrentOwner;
+        if (owner is null) return _queue.Count;
+        var eligible = _queue.Snapshot().Where(item => !item.Staged && item.Owner == owner).ToArray();
+        if (eligible.Length == 0) return _queue.Count;
+
+        await _deliveryGate.WaitAsync(ct);
         try
         {
-            var client = _client();
-            if (client is null) return _queue.Count;
-            foreach (var item in _queue.Snapshot())
+            foreach (var item in eligible)
             {
-                try
-                {
-                    await client.AddWorklogAsync(item.Key, item.StartedUtc.ToLocalTime(), item.Seconds, null, ct);
-                    _queue.Remove(item.Id);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _queue.Replace(item with { LastError = ex.Message, Attempts = item.Attempts + 1 });
-                    if (ex is JiraApiException { StatusCode: 401 }) throw;
-                }
+                var result = await DeliverCoreAsync(item.Id, ct);
+                if (result.IsAuthFailure) throw new JiraApiException(result.Error!, 401);
             }
         }
         finally
         {
-            _retryGate.Release();
+            _deliveryGate.Release();
             QueueChanged?.Invoke(this, EventArgs.Empty);
         }
         return _queue.Count;
+    }
+
+    public string? PendingStatus(PendingWorklog item) => BlockedReason(item, CurrentOwner) ?? item.LastError
+        ?? (item.MayHavePosted ? "Waiting to confirm the previous Jira request." : null);
+
+    private static string? BlockedReason(PendingWorklog item, WorklogOwner? currentOwner)
+    {
+        if (item.Owner is null) return "Original Jira sign-in is unknown. This worklog requires manual review.";
+        if (currentOwner != item.Owner) return "Sign in to the original Jira site and account to resume delivery.";
+        return null;
+    }
+
+    private async Task<WorklogResult> DeliverCoreAsync(Guid id, CancellationToken ct)
+    {
+        if (_queue.Find(id) is not { Staged: false } item) return new WorklogResult(WorklogOutcome.Skipped, 0);
+        var client = _client();
+        var owner = client is null ? null : WorklogOwner.FromConnection(client.Connection);
+        if (BlockedReason(item, owner) is { } blocked)
+            return new WorklogResult(WorklogOutcome.Queued, item.Seconds, blocked);
+
+        try
+        {
+            var account = (await client!.GetMyselfAsync(ct)).AccountId;
+            if (string.IsNullOrWhiteSpace(account) || (item.JiraAccountId is not null && item.JiraAccountId != account))
+                return KeepPending(item, "Jira could not confirm the original account for this worklog.");
+
+            // Settings may have reconnected while Jira was verifying the account.
+            if (!ReferenceEquals(client, _client()))
+                return new WorklogResult(WorklogOutcome.Queued, item.Seconds, "The Jira connection changed.");
+
+            var marker = $"Jira TaskBar session {item.Id:N}";
+            if (item.MayHavePosted)
+            {
+                var worklogs = await client.GetWorklogsAsync(item.Key, item.StartedUtc.AddSeconds(-1),
+                    item.StartedUtc.AddSeconds(1), ct);
+                // A missing worklog can still be processing server-side. Only positive evidence
+                // resolves an uncertain POST, and this branch never sends a second one.
+                if (!worklogs.Any(worklog => worklog.AuthorAccountId == account && worklog.Comment == marker))
+                    return KeepPending(item, "Jira has not confirmed the previous request. Verify the worklog in Jira before logging it manually.");
+            }
+            else
+            {
+                item = item with { JiraAccountId = account, MayHavePosted = true, Attempts = item.Attempts + 1, LastError = null };
+                if (!_queue.Replace(item)) return new WorklogResult(WorklogOutcome.Skipped, 0);
+                try
+                {
+                    await client.PostTrackedWorklogAsync(item.Key, item.StartedUtc.ToLocalTime(), item.Seconds, marker, ct);
+                }
+                catch (JiraApiException ex) when (!ex.ResponseWasSuccessful &&
+                    ex.StatusCode is 400 or 401 or 403 or 404 or 409 or 413 or 415 or 422 or 429)
+                {
+                    return KeepPending(item with { MayHavePosted = false }, ex.Message, ex.StatusCode == 401);
+                }
+            }
+
+            _queue.Remove(item.Id);
+            return new WorklogResult(WorklogOutcome.Posted, item.Seconds);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            return KeepPending(item, ex.Message, ex is JiraApiException { StatusCode: 401 });
+        }
+    }
+
+    private WorklogResult KeepPending(PendingWorklog item, string error, bool authFailure = false)
+    {
+        if (item.LastError != error || _queue.Find(item.Id)?.MayHavePosted != item.MayHavePosted)
+            _queue.Replace(item with { LastError = error });
+        return new WorklogResult(WorklogOutcome.Queued, item.Seconds, error, authFailure);
     }
 
     public void Discard(Guid id)

@@ -30,7 +30,7 @@ public static class Log
                 File.AppendAllText(FilePath, line);
             }
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Logging must never take the app down.
         }

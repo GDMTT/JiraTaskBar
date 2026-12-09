@@ -127,23 +127,28 @@ public class DataCenterTests
     public async Task PendingBatchStopsOnSignInFailureAndKeepsUnsentWorklogs()
     {
         using var directory = new TempDir();
-        var handler = new FakeHandler().Respond("{}").Respond("{}", HttpStatusCode.Unauthorized).Respond("{}").Respond("{}");
+        const string myself = """{"name":"agent"}""";
+        const string receipt = """{"id":"20"}""";
+        var handler = new FakeHandler().Respond(myself).Respond(receipt)
+            .Respond(myself).Respond("{}", HttpStatusCode.Unauthorized)
+            .Respond(myself).Respond(receipt).Respond(myself).Respond(receipt);
         var client = Create(handler);
         var store = new JsonFileStore<List<PendingWorklog>>(directory.File("queue.json"));
         var queue = new WorklogQueue(store);
         foreach (var key in new[] { "IT-1", "IT-2", "IT-3" })
-            queue.Enqueue(new PendingWorklog(Guid.NewGuid(), key, DateTimeOffset.UnixEpoch, 60, null, 0));
+            queue.Enqueue(new PendingWorklog(Guid.NewGuid(), key, DateTimeOffset.UnixEpoch, 60, null, 0,
+                WorklogOwner.FromConnection(client.Connection)));
         var service = new WorklogService(() => client, queue, () => ShortSessionMode.Skip);
 
         var error = await Assert.ThrowsAsync<JiraApiException>(() => service.RetryPendingAsync());
         Assert.Equal(401, error.StatusCode);
-        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(4, handler.Requests.Count);
         Assert.Collection(new WorklogQueue(store).Snapshot(),
             item => { Assert.Equal("IT-2", item.Key); Assert.Equal(1, item.Attempts); },
             item => { Assert.Equal("IT-3", item.Key); Assert.Equal(0, item.Attempts); });
 
         Assert.Equal(0, await service.RetryPendingAsync());
-        Assert.Equal(4, handler.Requests.Count);
+        Assert.Equal(8, handler.Requests.Count);
     }
 
     [Theory]
@@ -152,7 +157,8 @@ public class DataCenterTests
     public async Task DataCenterLoginPageKeepsTheWorklogPending(string contentType)
     {
         using var directory = new TempDir();
-        var handler = new FakeHandler().RespondBytes("<html><title>Sign in</title></html>"u8.ToArray(), contentType);
+        var handler = new FakeHandler().Respond("""{"name":"agent"}""")
+            .RespondBytes("<html><title>Sign in</title></html>"u8.ToArray(), contentType);
         var store = new JsonFileStore<List<PendingWorklog>>(directory.File("queue.json"));
         var client = Create(handler);
         var service = new WorklogService(() => client, new WorklogQueue(store), () => ShortSessionMode.Skip);
@@ -161,7 +167,9 @@ public class DataCenterTests
         var result = await service.LogAsync(new CompletedSession("IT-1", start, start.AddMinutes(1)));
         Assert.Equal(WorklogOutcome.Queued, result.Outcome);
         Assert.True(result.IsAuthFailure);
-        Assert.Equal("IT-1", Assert.Single(new WorklogQueue(store).Snapshot()).Key);
+        var pending = Assert.Single(new WorklogQueue(store).Snapshot());
+        Assert.Equal("IT-1", pending.Key);
+        Assert.True(pending.MayHavePosted);
     }
 
     [Fact]

@@ -27,6 +27,8 @@ public interface IJiraClient
     Task<IReadOnlyList<JiraWorklog>> GetWorklogsAsync(string issueKey, DateTimeOffset? startedFrom,
         DateTimeOffset startedUntil, CancellationToken ct = default) => GetWorklogsAsync(issueKey, ct);
     Task AddWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, string? comment = null, CancellationToken ct = default);
+    Task PostTrackedWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, string marker,
+        CancellationToken ct = default) => AddWorklogAsync(issueKey, startedLocal, timeSpentSeconds, marker, ct);
     Task UpdateWorklogAsync(string issueKey, JiraWorklog worklog, DateTimeOffset startedLocal,
         int timeSpentSeconds, CancellationToken ct = default);
     Task DeleteWorklogAsync(string issueKey, string worklogId, CancellationToken ct = default);
@@ -346,8 +348,18 @@ public sealed class JiraClient : IJiraClient
         return null;
     }
 
-    public Task AddWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, string? comment = null, CancellationToken ct = default) =>
+    public Task AddWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds,
+        string? comment = null, CancellationToken ct = default) =>
         PostWorklogAsync(issueKey, startedLocal, timeSpentSeconds, comment, ct);
+
+    public async Task PostTrackedWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds,
+        string marker, CancellationToken ct = default)
+    {
+        // The delivery queue owns retries. A proxy error or an unreadable reply can follow a successful POST.
+        var response = await PostWorklogAsync(issueKey, startedLocal, timeSpentSeconds, marker, ct, retryThrottle: false);
+        if (!IsNumericId(JiraPayloads.WorklogId((response as JsonObject)?["id"])))
+            throw new InvalidOperationException("Jira did not return a worklog ID.");
+    }
 
     public Task<string?> AddWorklogWithIdAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, CancellationToken ct = default) =>
         AddWorklogWithIdAsync(issueKey, startedLocal, timeSpentSeconds, null, ct);
@@ -361,9 +373,9 @@ public sealed class JiraClient : IJiraClient
     }
 
     private Task<JsonNode?> PostWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds,
-        string? comment, CancellationToken ct) => SendAsync(HttpMethod.Post,
+        string? comment, CancellationToken ct, bool retryThrottle = true) => SendAsync(HttpMethod.Post,
         $"{ApiPath}/issue/{Uri.EscapeDataString(issueKey)}/worklog",
-        JiraPayloads.Worklog(startedLocal, timeSpentSeconds, comment, usePlainText: Connection.IsDataCenter), ct);
+        JiraPayloads.Worklog(startedLocal, timeSpentSeconds, comment, usePlainText: Connection.IsDataCenter), ct, retryThrottle);
 
     public Task UpdateWorklogAsync(string issueKey, JiraWorklog worklog, DateTimeOffset startedLocal,
         int timeSpentSeconds, CancellationToken ct = default)
@@ -538,16 +550,17 @@ public sealed class JiraClient : IJiraClient
         return bytes.Length <= MaxIconBytes && bytes.AsSpan().StartsWith(PngSignature) ? bytes : null;
     }
 
-    private Task<JsonNode?> SendAsync(HttpMethod method, string url, JsonNode? body, CancellationToken ct)
+    private Task<JsonNode?> SendAsync(HttpMethod method, string url, JsonNode? body, CancellationToken ct,
+        bool retryThrottle = true)
     {
         var json = body?.ToJsonString();
-        return SendRequestAsync(() =>
+        return SendWithRetryAsync(() =>
         {
             var request = new HttpRequestMessage(method, url);
             if (json is not null)
                 request.Content = new StringContent(json, Encoding.UTF8, "application/json");
             return request;
-        }, ct);
+        }, ReadResponseAsync, ct, retryThrottle);
     }
 
     /// <summary>
@@ -558,7 +571,7 @@ public sealed class JiraClient : IJiraClient
         SendWithRetryAsync(createRequest, ReadResponseAsync, ct);
 
     private async Task<T> SendWithRetryAsync<T>(Func<HttpRequestMessage> createRequest,
-        Func<HttpResponseMessage, CancellationToken, Task<T>> readResponse, CancellationToken ct)
+        Func<HttpResponseMessage, CancellationToken, Task<T>> readResponse, CancellationToken ct, bool retryThrottle = true)
     {
         for (var attempt = 0; ; attempt++)
         {
@@ -566,7 +579,7 @@ public sealed class JiraClient : IJiraClient
             using var response = await _http.SendAsync(request, ct);
             var status = (int)response.StatusCode;
             if (Connection.IsDataCenter) CheckDataCenterSignIn(response, status);
-            if (status is 429 or 503 && attempt < MaxThrottleRetries)
+            if (retryThrottle && (status is 429 or 503) && attempt < MaxThrottleRetries)
             {
                 await _delay(RetryDelay(response, attempt), ct);
                 continue;
@@ -590,7 +603,8 @@ public sealed class JiraClient : IJiraClient
     }
 
     private static JiraApiException UnexpectedDataCenterSignInPage() => new(
-        "Jira returned a web page for a REST request. Check the Data Center base URL and whether REST Basic sign-in is enabled.", 401);
+        "Jira returned a web page for a REST request. Check the Data Center base URL and whether REST Basic sign-in is enabled.",
+        401, responseWasSuccessful: true);
 
     /// <summary>Honours Retry-After (seconds or date), otherwise exponential back-off: 2s, 4s, 8s.</summary>
     private static TimeSpan RetryDelay(HttpResponseMessage response, int attempt)
