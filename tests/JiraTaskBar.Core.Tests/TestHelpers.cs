@@ -91,8 +91,11 @@ public sealed class FakeCredentialBackend : ICredentialBackend
 
 public sealed class FakeJiraClient : IJiraClient
 {
-    public JiraConnection Connection { get; } = new(new Uri("https://example.atlassian.net/"), "me@example.com", "token");
+    public JiraConnection Connection { get; init; } = new(new Uri("https://example.atlassian.net/"), "me@example.com", "token");
+    public string AccountId { get; init; } = "original-account";
     public List<(string Key, DateTimeOffset Started, int Seconds)> Worklogs { get; } = [];
+    public List<JiraWorklog> JiraWorklogs { get; } = [];
+    public Func<string?, CancellationToken, Task>? OnPostWorklog { get; init; }
     public int FailuresRemaining { get; set; }
 
     public Task AddWorklogAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, string? comment = null, CancellationToken ct = default)
@@ -100,8 +103,9 @@ public sealed class FakeJiraClient : IJiraClient
         if (FailuresRemaining > 0)
         {
             FailuresRemaining--;
-            throw new HttpRequestException("network down");
+            throw new JiraApiException("Jira is throttling requests", 429);
         }
+        if (OnPostWorklog is not null) return OnPostWorklog(comment, ct);
         Worklogs.Add((issueKey, startedLocal, timeSpentSeconds));
         return Task.CompletedTask;
     }
@@ -110,7 +114,7 @@ public sealed class FakeJiraClient : IJiraClient
         int timeSpentSeconds, CancellationToken ct = default) =>
         throw new NotSupportedException();
 
-    public Task<JiraUser> GetMyselfAsync(CancellationToken ct = default) => throw new NotSupportedException();
+    public Task<JiraUser> GetMyselfAsync(CancellationToken ct = default) => Task.FromResult(new JiraUser(AccountId, "Jordan", null));
     public Task<JiraDurationSettings> GetTimeTrackingConfigurationAsync(CancellationToken ct = default) =>
         Task.FromResult(JiraDurationSettings.Default);
     public Task<IReadOnlyList<JiraPriority>> GetPrioritiesAsync(CancellationToken ct = default) => throw new NotSupportedException();
@@ -118,7 +122,8 @@ public sealed class FakeJiraClient : IJiraClient
     public Task<IReadOnlyList<JiraIssueLookup>> FetchIssuesByKeyAsync(IReadOnlyList<string> keys, IReadOnlyList<JiraPriority> priorities, CancellationToken ct = default) => throw new NotSupportedException();
     public Task<IReadOnlyList<JiraIssue>> FindWorklogIssuesAsync(string accountId, DateOnly until, CancellationToken ct = default) => throw new NotSupportedException();
     public Task<JiraSla?> GetRequestSlaAsync(string issueKey, CancellationToken ct = default) => Task.FromResult<JiraSla?>(null);
-    public Task<IReadOnlyList<JiraWorklog>> GetWorklogsAsync(string issueKey, CancellationToken ct = default) => throw new NotSupportedException();
+    public Task<IReadOnlyList<JiraWorklog>> GetWorklogsAsync(string issueKey, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<JiraWorklog>>(JiraWorklogs.Where(worklog => worklog.IssueKey == issueKey).ToList());
     public Task AddCommentAsync(string issueKey, string wikiMarkup, bool isInternal, CancellationToken ct = default) => throw new NotSupportedException();
     public Task AddWorklogCommentAsync(string issueKey, string worklogId, string wikiMarkup, CancellationToken ct = default) => throw new NotSupportedException();
     public Task<string?> AddWorklogWithIdAsync(string issueKey, DateTimeOffset startedLocal, int timeSpentSeconds, CancellationToken ct = default) => throw new NotSupportedException();

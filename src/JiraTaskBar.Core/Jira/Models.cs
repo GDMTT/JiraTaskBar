@@ -129,9 +129,10 @@ public sealed record JiraConnection(Uri SiteUrl, string Email, string ApiToken, 
     }
 }
 
-public sealed class JiraApiException(string message, int statusCode) : Exception(message)
+public sealed class JiraApiException(string message, int statusCode, bool responseWasSuccessful = false) : Exception(message)
 {
     public int StatusCode { get; } = statusCode;
+    public bool ResponseWasSuccessful { get; } = responseWasSuccessful;
 }
 
 /// <summary>Sorts issues so priority 1 comes first, then by key in natural order (ABC-2 before ABC-10).</summary>

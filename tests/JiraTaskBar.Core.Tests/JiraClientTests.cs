@@ -283,6 +283,33 @@ public class JiraClientTests
         Assert.Equal(2, comment["content"]!.AsArray().Count);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    public async Task Timer_worklog_post_leaves_retries_to_the_delivery_queue(HttpStatusCode status)
+    {
+        var (client, handler) = Create();
+        handler.Respond("{}", status).Respond("""{"id":"20"}""", HttpStatusCode.Created);
+
+        var error = await Assert.ThrowsAsync<JiraApiException>(() =>
+            client.PostTrackedWorklogAsync("ABC-1", DateTimeOffset.Now, 60, "session marker"));
+
+        Assert.Equal((int)status, error.StatusCode);
+        Assert.Equal(HttpMethod.Post, Assert.Single(handler.Requests).Method);
+    }
+
+    [Fact]
+    public async Task Timer_worklog_post_requires_a_Jira_receipt()
+    {
+        var (client, handler) = Create();
+        handler.Respond("{}", HttpStatusCode.Created);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.PostTrackedWorklogAsync("ABC-1", DateTimeOffset.Now, 60, "session marker"));
+
+        Assert.Equal(HttpMethod.Post, Assert.Single(handler.Requests).Method);
+    }
+
     [Fact]
     public async Task Existing_worklog_can_be_moved_and_resized()
     {

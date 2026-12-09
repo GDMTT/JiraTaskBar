@@ -1,11 +1,42 @@
 using System.Collections.Concurrent;
 using System.IO;
 using JiraTaskBar.App.Services;
+using JiraTaskBar.Core.Storage;
 
 namespace JiraTaskBar.App.Tests;
 
+[CollectionDefinition("App data directory", DisableParallelization = true)]
+public class AppDataDirectoryCollection;
+
+[Collection("App data directory")]
 public class TicketFolderInitializerTests
 {
+    [Fact]
+    public async Task Folder_warning_is_reported_when_writing_the_log_is_denied()
+    {
+        var originalDirectory = AppPaths.DataDirectory;
+        var temporaryDirectory = Directory.CreateTempSubdirectory("JiraTaskBarLog");
+        var logDirectory = temporaryDirectory.CreateSubdirectory("log.txt");
+        try
+        {
+            AppPaths.DataDirectory = temporaryDirectory.FullName;
+            Assert.Throws<UnauthorizedAccessException>(() => File.AppendAllText(logDirectory.FullName, "denied"));
+            string? warning = null;
+            var initializer = new TicketFolderInitializer(
+                (_, _) => throw new IOException("The ticket folder is unavailable."), value => warning = value);
+
+            await initializer.QueueAsync(@"C:\Tickets", ["ABC-1"]);
+
+            Assert.Equal("Could not create one pinned ticket folder. Check the folder location in Settings.", warning);
+        }
+        finally
+        {
+            AppPaths.DataDirectory = originalDirectory;
+            logDirectory.Delete();
+            temporaryDirectory.Delete();
+        }
+    }
+
     [Fact]
     public async Task Blocked_folder_work_is_coalesced_and_cannot_hold_up_a_new_root()
     {

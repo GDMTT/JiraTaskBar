@@ -55,12 +55,12 @@ public sealed class AppController : IDisposable
         _app = app;
         Settings = _settingsStore.Load() ?? new AppSettings();
         _credentials = LoadCredentials();
-        Tracker = new TimeTracker(new JsonFileStore<TrackerState>(AppPaths.File("state.json")), TimeProvider.System);
         ContextHistory = new ContextSwitchHistory(
             new JsonFileStore<ContextSwitchHistoryState>(AppPaths.File("context-switch-history.json")));
         Worklogs = new WorklogService(() => Client,
             new WorklogQueue(new JsonFileStore<List<PendingWorklog>>(AppPaths.File("pending-worklogs.json"))),
             () => Settings.ShortSessions);
+        Tracker = new TimeTracker(new JsonFileStore<TrackerState>(AppPaths.File("state.json")), TimeProvider.System, Worklogs);
         Icons = new IssueTypeIcons(() => Client);
         Bar = new BarViewModel(this);
 
@@ -416,19 +416,20 @@ public sealed class AppController : IDisposable
 
     private async Task PostWorklogAsync(CompletedSession session)
     {
-        var result = await Worklogs.LogAsync(session);
+        var client = Client;
+        var result = await Worklogs.DeliverAsync(session.Id);
         Log.Info($"Worklog {session.Key} {session.Duration} -> {result.Outcome} {result.Error}");
         Bar.PendingWorklogs = Worklogs.PendingCount;
         if (result.Outcome == WorklogOutcome.Posted)
             RefreshWorklogCalendars();
-        if (result.IsAuthFailure)
+        if (result.IsAuthFailure && client is not null)
         {
-            ReportAuthFailure();
+            Bar.ReportJiraSignInFailure(client, new JiraApiException(result.Error!, 401));
         }
         else if (result.Outcome == WorklogOutcome.Queued)
         {
             _tray?.ShowNotification("Worklog not saved yet",
-                $"{session.Key}: {BarViewModel.FormatElapsed(session.Duration)} will be retried automatically.\n{result.Error}",
+                $"{session.Key}: {BarViewModel.FormatElapsed(session.Duration)} is saved locally.\n{result.Error}",
                 NotificationIcon.Warning);
         }
     }
@@ -986,7 +987,7 @@ public sealed class AppController : IDisposable
         var text = new StringBuilder("These worklogs couldn't be saved to Jira yet:\n\n");
         foreach (var p in pending)
             text.AppendLine($"• {p.Key}  {BarViewModel.FormatElapsed(TimeSpan.FromSeconds(p.Seconds))}  " +
-                            $"from {p.StartedUtc.ToLocalTime():ddd HH:mm} – {p.LastError}");
+                            $"from {p.StartedUtc.ToLocalTime():ddd HH:mm} – {Worklogs.PendingStatus(p)}");
 
         var box = new MessageBox
         {

@@ -1,3 +1,4 @@
+using JiraTaskBar.Core.Jira;
 using JiraTaskBar.Core.Storage;
 using JiraTaskBar.Core.Tracking;
 
@@ -447,6 +448,138 @@ public class WorklogTests : IDisposable
         Assert.Equal("ABC-1", posted.Key);
         Assert.Equal(900, posted.Seconds);
         Assert.Equal(Start, posted.Started.ToUniversalTime());
+    }
+
+    [Theory]
+    [InlineData("site")]
+    [InlineData("login")]
+    [InlineData("account ID")]
+    public async Task Pending_worklog_waits_for_its_original_sign_in(string changed)
+    {
+        var original = new FakeJiraClient { FailuresRemaining = 1 };
+        IJiraClient current = original;
+        var store = new JsonFileStore<List<PendingWorklog>>(_dir.File("queue.json"));
+        var service = new WorklogService(() => current, new WorklogQueue(store), () => ShortSessionMode.Skip);
+        await service.LogAsync(new CompletedSession("ABC-1", Start, Start.AddMinutes(15)));
+
+        var different = new FakeJiraClient
+        {
+            Connection = original.Connection with
+            {
+                SiteUrl = changed == "site" ? new Uri("https://other.atlassian.net/") : original.Connection.SiteUrl,
+                Email = changed == "login" ? "other@example.com" : original.Connection.Email,
+            },
+            AccountId = changed == "account ID" ? "other-account" : original.AccountId,
+        };
+        current = different;
+        var restarted = new WorklogService(() => current, new WorklogQueue(store), () => ShortSessionMode.Skip);
+        Assert.Equal(1, await restarted.RetryPendingAsync());
+        Assert.Empty(different.Worklogs);
+        Assert.Equal(WorklogOwner.FromConnection(original.Connection), Assert.Single(restarted.Pending).Owner);
+
+        current = original;
+        Assert.Equal(0, await restarted.RetryPendingAsync());
+        Assert.Equal("ABC-1", Assert.Single(original.Worklogs).Key);
+    }
+
+    [Fact]
+    public async Task Timer_stopped_after_reconnecting_keeps_the_sign_in_from_when_it_started()
+    {
+        var original = new FakeJiraClient();
+        var different = new FakeJiraClient { Connection = original.Connection with { Email = "other@example.com" } };
+        IJiraClient current = original;
+        var store = new JsonFileStore<List<PendingWorklog>>(_dir.File("queue.json"));
+        var service = new WorklogService(() => current, new WorklogQueue(store), () => ShortSessionMode.Skip);
+        var time = new FakeTime(Start);
+        var tracker = new TimeTracker(new JsonFileStore<TrackerState>(_dir.File("timer.json")), time, service);
+        tracker.Start("ABC-1");
+        time.Advance(TimeSpan.FromMinutes(2));
+
+        current = different;
+        var completed = tracker.Stop()!;
+        Assert.Equal(WorklogOutcome.Queued, (await service.DeliverAsync(completed.Id)).Outcome);
+        Assert.Empty(different.Worklogs);
+
+        current = original;
+        Assert.Equal(0, await service.RetryPendingAsync());
+        Assert.Equal("ABC-1", Assert.Single(original.Worklogs).Key);
+    }
+
+    [Fact]
+    public async Task Legacy_pending_worklogs_are_retained_without_automatic_delivery()
+    {
+        var store = new JsonFileStore<List<PendingWorklog>>(_dir.File("queue.json"));
+        File.WriteAllText(store.FilePath, """
+            [{"Id":"aa520914-854c-49bf-9ed0-4b8e752f8892","Key":"ABC-1",
+              "StartedUtc":"2026-10-28T08:00:00+00:00","Seconds":60,"LastError":"Network error","Attempts":1}]
+            """);
+        var jira = new FakeJiraClient();
+        var service = new WorklogService(() => jira, new WorklogQueue(store), () => ShortSessionMode.Skip);
+
+        Assert.Equal(1, await service.RetryPendingAsync());
+        Assert.Empty(jira.Worklogs);
+        Assert.Contains("unknown", service.PendingStatus(Assert.Single(service.Pending)));
+    }
+
+    [Fact]
+    public async Task Interrupted_stop_and_log_is_confirmed_after_restart_without_posting_twice()
+    {
+        using var shutdown = new CancellationTokenSource();
+        var requestStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var jira = new FakeJiraClient
+        {
+            OnPostWorklog = async (comment, ct) =>
+            {
+                requestStarted.SetResult(comment!);
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            },
+        };
+        var timerStore = new JsonFileStore<TrackerState>(_dir.File("timer.json"));
+        var queueStore = new JsonFileStore<List<PendingWorklog>>(_dir.File("queue.json"));
+        var service = new WorklogService(() => jira, new WorklogQueue(queueStore), () => ShortSessionMode.Skip);
+        var time = new FakeTime(Start);
+        var tracker = new TimeTracker(timerStore, time, service);
+        tracker.Start("ABC-1");
+        time.Advance(TimeSpan.FromMinutes(5));
+
+        var completed = tracker.Stop()!;
+        Assert.Null(timerStore.Load()!.Active);
+        var staged = Assert.Single(new WorklogQueue(queueStore).Snapshot());
+        Assert.Equal(completed.Id, staged.Id);
+        Assert.Equal(300, staged.Seconds);
+        Assert.False(staged.MayHavePosted);
+
+        var delivery = service.DeliverAsync(completed.Id, shutdown.Token);
+        var marker = await requestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(Assert.Single(new WorklogQueue(queueStore).Snapshot()).MayHavePosted);
+        shutdown.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => delivery);
+
+        var reloaded = new WorklogService(() => jira, new WorklogQueue(queueStore), () => ShortSessionMode.Skip);
+        Assert.Null(new TimeTracker(timerStore, time, reloaded).PendingRecovery);
+        Assert.Equal(1, await reloaded.RetryPendingAsync());
+        jira.JiraWorklogs.Add(new JiraWorklog("20", "ABC-1", Start, 300, "Jordan", marker)
+            { AuthorAccountId = jira.AccountId });
+        Assert.Equal(0, await reloaded.RetryPendingAsync());
+        Assert.Empty(new WorklogQueue(queueStore).Snapshot());
+    }
+
+    [Fact]
+    public async Task Restart_releases_a_staged_worklog_without_recovering_its_timer_again()
+    {
+        var jira = new FakeJiraClient();
+        var timerStore = new JsonFileStore<TrackerState>(_dir.File("timer.json"));
+        var queueStore = new JsonFileStore<List<PendingWorklog>>(_dir.File("queue.json"));
+        var id = Guid.NewGuid();
+        var owner = WorklogOwner.FromConnection(jira.Connection);
+        timerStore.Save(new TrackerState { Active = new ActiveSession("ABC-1", Start, Start.AddMinutes(5), id, owner) });
+        queueStore.Save([new PendingWorklog(id, "ABC-1", Start, 300, null, 0, owner, Staged: true)]);
+
+        var service = new WorklogService(() => jira, new WorklogQueue(queueStore), () => ShortSessionMode.Skip);
+        Assert.Null(new TimeTracker(timerStore, new FakeTime(Start), service).PendingRecovery);
+        Assert.Null(timerStore.Load()!.Active);
+        Assert.Equal(0, await service.RetryPendingAsync());
+        Assert.Single(jira.Worklogs);
     }
 
     [Fact]
