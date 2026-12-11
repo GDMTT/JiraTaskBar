@@ -1,10 +1,10 @@
 using System.IO;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
-using System.Windows.Media;
 using System.Windows.Threading;
 using H.NotifyIcon;
 using H.NotifyIcon.Core;
@@ -30,6 +30,7 @@ public sealed class AppController : IDisposable
     private readonly SecretStore _secrets = new(AppPaths.File("credentials.bin"), legacyTokenPath: AppPaths.File("token.bin"));
     private readonly DispatcherTimer _tick = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer _refresh = new();
+    private readonly DispatcherTimer _trayRetry = new(DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(10) };
     private readonly Dictionary<string, CommentWindow> _commentWindows = new(StringComparer.OrdinalIgnoreCase);
     private WorklogCalendarWindow? _worklogWindow;
     private readonly List<Task> _inflightWorklogs = [];
@@ -40,6 +41,7 @@ public sealed class AppController : IDisposable
     private IJiraClient? _additionalTicketClient;
     private Dictionary<string, JiraIssue> _additionalTicketCache = new(StringComparer.OrdinalIgnoreCase);
     private TaskbarIcon? _tray;
+    private bool? _trayHasIssues;
     private BarWindow? _bar;
     private ContextReportWindow? _contextReportWindow;
     private AboutWindow? _aboutWindow;
@@ -50,9 +52,12 @@ public sealed class AppController : IDisposable
     private bool _contextHistoryVersionWarningLogged;
     private StoredCredentials? _credentials;
 
-    public AppController(Application app)
+    public AppController(Application app) : this(app, shellIntegrationEnabled: true) { }
+
+    internal AppController(Application app, bool shellIntegrationEnabled)
     {
         _app = app;
+        ShellIntegrationEnabled = shellIntegrationEnabled;
         Settings = _settingsStore.Load() ?? new AppSettings();
         _credentials = LoadCredentials();
         Tracker = new TimeTracker(new JsonFileStore<TrackerState>(AppPaths.File("state.json")), TimeProvider.System);
@@ -63,6 +68,13 @@ public sealed class AppController : IDisposable
             () => Settings.ShortSessions);
         Icons = new IssueTypeIcons(() => Client);
         Bar = new BarViewModel(this);
+        Bar.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(BarViewModel.StatusMessage) or nameof(BarViewModel.TicketFolderWarning)
+                or nameof(BarViewModel.HasPending))
+                UpdateTrayStatus();
+        };
+        _trayRetry.Tick += (_, _) => TryRegisterTray();
 
         Tracker.SessionCompleted += (_, session) =>
         {
@@ -75,7 +87,7 @@ public sealed class AppController : IDisposable
         Tracker.Changed += (_, _) =>
         {
             Bar.SyncActive();
-            UpdateTrayTooltip();
+            UpdateTrayStatus();
             _worklogWindow?.RefreshLocalEntries();
         };
         Worklogs.QueueChanged += (_, _) => RefreshPendingWorklogState();
@@ -99,32 +111,42 @@ public sealed class AppController : IDisposable
 
     public bool IsExiting { get; private set; }
 
+    internal bool ShellIntegrationEnabled { get; }
+    internal bool CanHideBar => _tray?.IsCreated == true;
+
     public async Task StartAsync()
     {
         Log.Info("Starting Jira TaskBar");
+        _bar = new BarWindow(Bar, this);
+        if (!ShellIntegrationEnabled) _bar.Title = "Jira TaskBar (docking and tray disabled)";
+        _bar.Show();
+
+        // Paint the window before calling Explorer for docking or tray registration.
+        await Dispatcher.Yield(DispatcherPriority.Background);
+        if (IsExiting) return;
+
+        Log.Info("Bar window shown; restoring saved dock position");
+        RestoreDock();
+        ApplyDisplaySettings();
+        if (!ShellIntegrationEnabled)
+            Log.Info("Running without Windows docking or tray integration");
         PurgeLeftovers();
-        if (TrySite() is null)
+        if (TrySite() is null && !ShowSettingsDialog(firstRun: true))
         {
-            if (!ShowSettingsDialog(firstRun: true))
-            {
-                _app.Shutdown();
-                return;
-            }
+            IsExiting = true;
+            _app.Shutdown();
+            return;
         }
 
         Connect();
-        CreateTray();
-
-        _bar = new BarWindow(Bar, this) { Opacity = 0 };
-        _bar.Show();
-        RestoreDock();
         ApplyDisplaySettings();
-        _bar.Opacity = 1;
+        if (ShellIntegrationEnabled)
+            _ = _app.Dispatcher.InvokeAsync(TryRegisterTray, DispatcherPriority.Background);
 
         await ResolveRecoveryAsync();
+        if (IsExiting) return;
         Bar.PendingWorklogs = Worklogs.PendingCount;
         Bar.SyncActive();
-        UpdateTrayTooltip();
 
         _tick.Tick += OnTick;
         _tick.Start();
@@ -425,11 +447,18 @@ public sealed class AppController : IDisposable
         {
             ReportAuthFailure();
         }
-        else if (result.Outcome == WorklogOutcome.Queued)
+        else if (result.Outcome == WorklogOutcome.Queued && !IsExiting && _tray is { IsCreated: true } tray)
         {
-            _tray?.ShowNotification("Worklog not saved yet",
-                $"{session.Key}: {BarViewModel.FormatElapsed(session.Duration)} will be retried automatically.\n{result.Error}",
-                NotificationIcon.Warning);
+            try
+            {
+                tray.ShowNotification("Worklog not saved yet",
+                    $"{session.Key}: {BarViewModel.FormatElapsed(session.Duration)} will be retried automatically.\n{result.Error}",
+                    NotificationIcon.Warning);
+            }
+            catch (InvalidOperationException ex)
+            {
+                RetryTrayRegistration(ex);
+            }
         }
     }
 
@@ -594,19 +623,19 @@ public sealed class AppController : IDisposable
         if (_bar is null) return;
         var monitor = MonitorInfo.ByDeviceOrPrimary(Settings.MonitorDevice);
         _bar.ApplyDock(Settings.Dock, monitor);
-        if (Settings.Dock == DockEdge.Floating)
+        if (_bar.DockEdge == DockEdge.Floating)
             _bar.PlaceFloating((int?)Settings.FloatLeft, (int?)Settings.FloatTop, monitor);
     }
 
     public void SetDock(DockEdge edge, MonitorInfo monitor)
     {
-        if (_bar is null) return;
+        if (_bar is null || !ShellIntegrationEnabled) return;
         _bar.ApplyDock(edge, monitor);
-        if (edge == DockEdge.Floating)
+        if (_bar.DockEdge == DockEdge.Floating)
         {
             var sameMonitor = string.Equals(Settings.MonitorDevice, monitor.Device, StringComparison.OrdinalIgnoreCase);
             _bar.PlaceFloating(sameMonitor ? (int?)Settings.FloatLeft : null, sameMonitor ? (int?)Settings.FloatTop : null, monitor);
-            SaveFloatingPosition(monitor);
+            if (edge == DockEdge.Floating) SaveFloatingPosition(monitor);
             return;
         }
         Settings.Dock = edge;
@@ -616,7 +645,7 @@ public sealed class AppController : IDisposable
 
     public void SaveFloatingPosition(MonitorInfo monitor)
     {
-        if (_bar is null) return;
+        if (_bar is null || !ShellIntegrationEnabled) return;
         var (x, y) = _bar.PhysicalPosition();
         Settings.Dock = DockEdge.Floating;
         Settings.MonitorDevice = monitor.Device;
@@ -646,6 +675,7 @@ public sealed class AppController : IDisposable
         menu.Items.Add(Item("Context switching…", null, OpenContextReport));
 
         var dock = Item("Dock", SymbolRegular.PanelLeft24, null);
+        dock.IsEnabled = ShellIntegrationEnabled;
         foreach (var edge in Enum.GetValues<DockEdge>())
         {
             var label = edge == DockEdge.Floating ? "Floating" : $"{edge} edge";
@@ -656,7 +686,9 @@ public sealed class AppController : IDisposable
         }
         menu.Items.Add(dock);
 
-        menu.Items.Add(Item(_bar?.IsVisible == true ? "Hide bar" : "Show bar", SymbolRegular.WindowNew24, ToggleBarVisibility));
+        var visibility = Item(_bar?.IsVisible == true ? "Hide bar" : "Show bar", SymbolRegular.WindowNew24, ToggleBarVisibility);
+        visibility.IsEnabled = _bar is not null && (!_bar.IsVisible || CanHideBar);
+        menu.Items.Add(visibility);
         menu.Items.Add(new Separator());
         menu.Items.Add(Item("Settings…", SymbolRegular.Settings24, OpenSettings));
 
@@ -689,34 +721,109 @@ public sealed class AppController : IDisposable
     private MonitorInfo CurrentMonitor() =>
         _bar is null ? MonitorInfo.Primary() : MonitorInfo.FromWindow(new WindowInteropHelper(_bar).Handle);
 
-    private void CreateTray()
+    private TaskbarIcon CreateTray()
     {
-        var accent = SystemParameters.WindowGlassColor;
         var trayMenu = new ContextMenu();
         trayMenu.Opened += (_, _) => PopulateMenu(trayMenu);
         PopulateMenu(trayMenu);
 
-        _tray = new TaskbarIcon
+        var tray = new TaskbarIcon
         {
-            ToolTipText = "Jira TaskBar",
-            IconSource = new GeneratedIconSource
-            {
-                Text = "J",
-                Foreground = Brushes.White,
-                Background = new SolidColorBrush(Color.FromRgb(accent.R, accent.G, accent.B)),
-                FontWeight = FontWeights.Bold,
-            },
             ContextMenu = trayMenu,
             NoLeftClickDelay = true,
         };
-        _tray.TrayLeftMouseUp += (_, _) => ToggleBarVisibility();
-        _tray.ForceCreate(enablesEfficiencyMode: false);
+        tray.TrayLeftMouseUp += (_, _) => ToggleBarVisibility();
+        tray.TrayIcon.MessageWindow.TaskbarCreated += (_, _) =>
+            _ = _app.Dispatcher.InvokeAsync(() =>
+            {
+                // H.NotifyIcon tries to re-add the icon first when Explorer restarts.
+                if (!IsExiting && !tray.IsCreated)
+                    RetryTrayRegistration(new InvalidOperationException("Windows Explorer restarted without restoring the tray icon."));
+            }, DispatcherPriority.Background);
+        return tray;
     }
 
-    private void UpdateTrayTooltip()
+    private void TryRegisterTray()
     {
-        if (_tray is null) return;
-        _tray.ToolTipText = Tracker.Active is { } active ? $"Jira TaskBar – timing {active.Key}" : "Jira TaskBar – no timer running";
+        if (IsExiting) return;
+        if (!_trayRetry.IsEnabled) Log.Info("Registering the Windows tray icon");
+
+        try
+        {
+            _tray ??= CreateTray();
+            ApplyTrayStatus(_tray);
+            _tray.ForceCreate(enablesEfficiencyMode: false);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ExternalException or ArgumentException)
+        {
+            RetryTrayRegistration(ex);
+            return;
+        }
+
+        _trayRetry.Stop();
+        Bar.TrayWarning = null;
+        if (_bar is not null) _bar.ShowInTaskbar = false;
+        Log.Info("Windows tray icon available");
+    }
+
+    private void UpdateTrayStatus()
+    {
+        if (IsExiting || _tray is not { IsCreated: true } tray) return;
+        try
+        {
+            ApplyTrayStatus(tray);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ExternalException or ArgumentException)
+        {
+            RetryTrayRegistration(ex);
+        }
+    }
+
+    private void ApplyTrayStatus(TaskbarIcon tray)
+    {
+        var hasIssues = Bar.StatusMessage is not null || Bar.TicketFolderWarning is not null || Bar.HasPending;
+        var tooltip = hasIssues ? "JTB – check the bar for details" : Tracker.Active is { } active
+            ? $"JTB – timing {active.Key}" : "JTB – no timer running";
+        tray.ToolTipText = tooltip;
+        if (tray.TrayIcon.ToolTip != tooltip) tray.TrayIcon.UpdateToolTip(tooltip);
+
+        if (_trayHasIssues != hasIssues)
+        {
+            tray.Icon = CreateTrayIcon(hasIssues);
+            _trayHasIssues = hasIssues;
+        }
+        if (tray.Icon is { } icon && tray.TrayIcon.Icon != icon.Handle && !tray.UpdateIcon(icon))
+            throw new InvalidOperationException("Windows could not update the JTB tray icon.");
+    }
+
+    internal static System.Drawing.Icon CreateTrayIcon(bool hasIssues)
+    {
+        using var font = new System.Drawing.Font("Segoe UI", 45, System.Drawing.FontStyle.Bold);
+        using var background = new System.Drawing.SolidBrush(hasIssues ? System.Drawing.Color.Firebrick : System.Drawing.Color.DarkGreen);
+        using var bitmap = SystemDrawingIconGenerator.Generate(background, System.Drawing.Brushes.White,
+            backgroundType: BackgroundType.RoundedRectangle, cornerRadius: 16, text: "JTB", font: font);
+        var handle = bitmap.GetHicon();
+        try
+        {
+            using var borrowed = System.Drawing.Icon.FromHandle(handle);
+            return (System.Drawing.Icon)borrowed.Clone();
+        }
+        finally
+        {
+            NativeMethods.DestroyIcon(handle);
+        }
+    }
+
+    private void RetryTrayRegistration(Exception error)
+    {
+        _ = _tray?.TrayIcon.TryRemove();
+        if (_trayRetry.IsEnabled) return;
+
+        Log.Error("Could not register or update the Windows tray icon; will retry", error);
+        Bar.TrayWarning = "Windows tray icon unavailable. Retrying…";
+        if (_bar is not null) _bar.ShowInTaskbar = true;
+        if (_bar is { IsVisible: false }) ShowBar();
+        _trayRetry.Start();
     }
 
     private void ToggleBarVisibility()
@@ -728,9 +835,17 @@ public sealed class AppController : IDisposable
         }
         else
         {
-            _bar.Show();
-            RestoreDock();
+            ShowBar();
         }
+    }
+
+    internal void ShowBar(bool activate = false)
+    {
+        if (IsExiting || _bar is null) return;
+        if (!_bar.IsVisible) _bar.Show();
+        if (_bar.WindowState == WindowState.Minimized) _bar.WindowState = WindowState.Normal;
+        RestoreDock();
+        if (activate) _bar.Activate();
     }
 
     private void OpenSettings() => OpenSettings(message: null);
@@ -868,7 +983,7 @@ public sealed class AppController : IDisposable
         ApplyDisplaySettings();
         Connect();
         ApplyRefreshInterval();
-        _ = Bar.RefreshAsync();
+        Bar.RequestRefresh();
     }
 
     private bool ShowSettingsDialog(bool firstRun, string? message = null)
@@ -1042,6 +1157,7 @@ public sealed class AppController : IDisposable
         IsExiting = true;
         _tick.Stop();
         _refresh.Stop();
+        _trayRetry.Stop();
 
         Task[] inflight;
         lock (_inflightWorklogs) inflight = _inflightWorklogs.ToArray();
@@ -1057,6 +1173,7 @@ public sealed class AppController : IDisposable
 
     public void Dispose()
     {
+        _trayRetry.Stop();
         SystemEvents.SessionSwitch -= OnSessionSwitch;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _tray?.Dispose();

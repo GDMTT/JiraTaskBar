@@ -7,7 +7,7 @@
         Title="Jira TaskBar"
         WindowStyle="None"
         ResizeMode="NoResize"
-        ShowInTaskbar="False"
+        ShowInTaskbar="True"
         Topmost="True"
         SizeToContent="Height"
         Width="148"
@@ -178,24 +178,6 @@
         <StackPanel x:Name="Footer" DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Center" Margin="2">
             <ui:Button Content="{Binding FilterLabel}" ToolTip="{Binding FilterTooltip}" Click="Filter_Click"
                        Appearance="Transparent" Padding="3" MinWidth="0" MinHeight="0" FontSize="10" />
-            <ui:SymbolIcon x:Name="RefreshWarning" Symbol="Warning24" Foreground="#F5A623" FontSize="16" Margin="3,0"
-                           VerticalAlignment="Center" Focusable="True" ToolTip="{Binding DisplayStatusMessage}"
-                           AutomationProperties.Name="{Binding DisplayStatusMessage}">
-                <ui:SymbolIcon.Style>
-                    <Style TargetType="ui:SymbolIcon">
-                        <Setter Property="Visibility" Value="Collapsed" />
-                        <Style.Triggers>
-                            <MultiDataTrigger>
-                                <MultiDataTrigger.Conditions>
-                                    <Condition Binding="{Binding IsEmpty}" Value="False" />
-                                    <Condition Binding="{Binding HasStatus}" Value="True" />
-                                </MultiDataTrigger.Conditions>
-                                <Setter Property="Visibility" Value="Visible" />
-                            </MultiDataTrigger>
-                        </Style.Triggers>
-                    </Style>
-                </ui:SymbolIcon.Style>
-            </ui:SymbolIcon>
             <ui:Button Appearance="Transparent" Padding="5" MinWidth="0" MinHeight="0"
                        Icon="{ui:SymbolIcon Warning24}" Foreground="#F5A623"
                        Visibility="{Binding HasPending, Converter={StaticResource BoolToVisibility}}"
@@ -209,11 +191,23 @@
                        Click="MenuButton_Click" />
         </StackPanel>
 
+        <Border x:Name="RefreshWarning" DockPanel.Dock="Top" MaxWidth="290" Margin="3,2" Padding="5"
+                BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="4"
+                VerticalAlignment="Center" ToolTip="{Binding DisplayStatusMessage}"
+                Visibility="{Binding HasStatus, Converter={StaticResource BoolToVisibility}}">
+            <DockPanel>
+                <ui:SymbolIcon DockPanel.Dock="Left" Symbol="Warning24" Foreground="#F5A623" FontSize="14"
+                               Margin="0,0,5,0" VerticalAlignment="Top" />
+                <TextBlock x:Name="RefreshWarningText" Text="{Binding DisplayStatusMessage}" FontSize="11"
+                           TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
+            </DockPanel>
+        </Border>
+
         <Grid>
             <TextBlock Margin="8" TextWrapping="Wrap" FontSize="12" Opacity="0.75" TextAlignment="Center"
                        VerticalAlignment="Center"
                        Text="{Binding EmptyText}"
-                       Visibility="{Binding IsEmpty, Converter={StaticResource BoolToVisibility}}" />
+                       Visibility="{Binding ShowEmptyText, Converter={StaticResource BoolToVisibility}}" />
             <ScrollViewer x:Name="Scroller"
                           VerticalScrollBarVisibility="Hidden"
                           HorizontalScrollBarVisibility="Disabled"

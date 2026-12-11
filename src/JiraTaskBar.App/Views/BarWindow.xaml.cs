@@ -41,7 +41,6 @@ public partial class BarWindow : Window
         _app = app;
         DataContext = vm;
         _appBar = new AppBar(this);
-        SourceInitialized += (_, _) => HideFromAltTab();
         SizeChanged += (_, _) =>
         {
             // A floating bar grows as tickets load; keep it fully on screen.
@@ -72,23 +71,23 @@ public partial class BarWindow : Window
     /// <summary>Docks the bar to an edge of <paramref name="monitor"/>, or floats it there.</summary>
     public void ApplyDock(DockEdge edge, MonitorInfo monitor)
     {
-        if (edge == DockEdge.Floating)
+        if (edge != DockEdge.Floating && _app.ShellIntegrationEnabled)
         {
-            _appBar.Undock();
-            SetLayout(vertical: true);
-            SizeToContent = SizeToContent.Height;
-            Width = VerticalThickness;
-            MaxHeight = monitor.WorkArea.Height / monitor.Scale * 0.85;
-            SetRoundedCorners(true);
-            return;
+            var horizontal = edge is DockEdge.Top or DockEdge.Bottom;
+            SetLayout(vertical: !horizontal);
+            SizeToContent = SizeToContent.Manual;
+            MaxHeight = double.PositiveInfinity;
+            SetRoundedCorners(false);
+            if (_appBar.Dock(edge, monitor.Handle, horizontal ? HorizontalBarHeight : VerticalThickness)) return;
+            Log.Error("Windows could not register the bar at the requested screen edge");
         }
 
-        var horizontal = edge is DockEdge.Top or DockEdge.Bottom;
-        SetLayout(vertical: !horizontal);
-        SizeToContent = SizeToContent.Manual;
-        MaxHeight = double.PositiveInfinity;
-        SetRoundedCorners(false);
-        _appBar.Dock(edge, monitor.Handle, horizontal ? HorizontalBarHeight : VerticalThickness);
+        _appBar.Undock();
+        SetLayout(vertical: true);
+        SizeToContent = SizeToContent.Height;
+        Width = VerticalThickness;
+        MaxHeight = monitor.WorkArea.Height / monitor.Scale * 0.85;
+        SetRoundedCorners(true);
     }
 
     /// <summary>Moves a floating bar to a physical-pixel position, keeping it on screen.</summary>
@@ -101,6 +100,7 @@ public partial class BarWindow : Window
     /// <summary>Hides the bar and releases any screen edge it reserved.</summary>
     public void HideBar()
     {
+        if (!_app.CanHideBar) return;
         _appBar.Undock();
         Hide();
     }
@@ -135,6 +135,7 @@ public partial class BarWindow : Window
 
         DockPanel.SetDock(Footer, vertical ? Dock.Bottom : Dock.Right);
         Footer.VerticalAlignment = VerticalAlignment.Center;
+        DockPanel.SetDock(RefreshWarning, vertical ? Dock.Top : Dock.Right);
 
         Scroller.VerticalScrollBarVisibility = vertical ? ScrollBarVisibility.Hidden : ScrollBarVisibility.Disabled;
         Scroller.HorizontalScrollBarVisibility = vertical ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Hidden;
@@ -144,12 +145,6 @@ public partial class BarWindow : Window
     {
         var preference = round ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
         DwmSetWindowAttribute(Hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref preference, sizeof(int));
-    }
-
-    private void HideFromAltTab()
-    {
-        var style = GetWindowLongPtr(Hwnd, GWL_EXSTYLE).ToInt64();
-        SetWindowLongPtr(Hwnd, GWL_EXSTYLE, new IntPtr(style | WS_EX_TOOLWINDOW));
     }
 
     private void Ticket_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -247,7 +242,7 @@ public partial class BarWindow : Window
 
         SetWindowPos(Hwnd, IntPtr.Zero, _dragStartWindow.Left + dx, _dragStartWindow.Top + dy, 0, 0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        UpdateSnapPreview(cursor);
+        if (_app.ShellIntegrationEnabled) UpdateSnapPreview(cursor);
     }
 
     private void Grip_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)

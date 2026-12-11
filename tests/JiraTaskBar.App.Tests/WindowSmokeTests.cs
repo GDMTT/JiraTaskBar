@@ -36,6 +36,27 @@ public class WindowSmokeTests
             app.Resources.Add("BoolToVisibility", new BooleanToVisibilityConverter());
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
+            var launchRequests = 0;
+            using (var activation = new LaunchActivation(() => launchRequests++))
+            {
+                Assert.True(LaunchActivation.TryShowRunningBar());
+                app.Dispatcher.Invoke(() => { }, DispatcherPriority.Background);
+                Assert.Equal(1, launchRequests);
+            }
+            Assert.False(LaunchActivation.TryShowRunningBar());
+
+            using (var recovery = new AppController(app, shellIntegrationEnabled: false))
+            {
+                var floating = new BarWindow(recovery.Bar, recovery);
+                floating.Show();
+                floating.ApplyDock(DockEdge.Top, MonitorInfo.Primary());
+                Assert.Equal(DockEdge.Floating, floating.DockEdge);
+                Assert.True(floating.ShowInTaskbar);
+                Assert.False(Assert.Single(recovery.BuildMenu().Items.OfType<MenuItem>(), item => Equals(item.Header, "Dock")).IsEnabled);
+                typeof(AppController).GetProperty(nameof(AppController.IsExiting))!.SetValue(recovery, true);
+                floating.Close();
+            }
+
             var controller = new AppController(app);
             var issue = new JiraIssue("SD-42", "Printer on fire", new JiraPriority("1", "1 - Critical", 1), "Waiting", "service_desk", "Incident");
 
@@ -177,9 +198,11 @@ public class WindowSmokeTests
             unsent.ForceClose();
             Assert.False(unsent.IsVisible);
 
-            // Same for Alt+F4 on the bar: it must not throw, and it hides after the close is cancelled.
+            // Closing or hiding the bar cannot strand the app when the tray is unavailable.
             bar.Close();
+            bar.HideBar();
             Assert.True(bar.IsVisible);
+            Assert.True(bar.ShowInTaskbar);
 
             var settings = new SettingsWindow(new AppSettings
             {
@@ -323,6 +346,8 @@ public class WindowSmokeTests
             AssertAddedTicketsJoinTheQueue(controller, bar, issue);
             AssertMenuAddsAndHighlightsTickets(controller, bar, issue);
             AssertFilteredRunningTicketsPreservePinOrder(controller, issue);
+            AssertRefreshStatus(controller, bar, issue);
+            AssertTrayIconColors();
             typeof(AppController).GetProperty(nameof(AppController.IsExiting))!.SetValue(controller, true);
             bar.Close();
             controller.Dispose();
@@ -330,6 +355,66 @@ public class WindowSmokeTests
             AssertCalendarShowsConfirmedChangeBeforeRangeReadCompletes(issue);
             app.Shutdown();
         });
+    }
+
+    private static void AssertRefreshStatus(AppController controller, BarWindow bar, JiraIssue issue)
+    {
+        var client = new NullJiraClient
+        {
+            Connection = new(new Uri("https://refresh-test.atlassian.net/"), "a@b.c", "token"),
+            QueueIssues = [issue with { ProjectTypeKey = "software" }],
+            SearchFailure = new HttpRequestException("Test network outage"),
+        };
+        var clientProperty = typeof(AppController).GetProperty(nameof(AppController.Client))!;
+        clientProperty.SetValue(controller, client);
+        try
+        {
+            if (controller.Bar.Tickets.Count == 0)
+                controller.Bar.Tickets.Add(new TicketViewModel(issue, _ => { }, _ => { }, _ => { }));
+            var existingTicket = controller.Bar.Tickets[0];
+            var warning = (FrameworkElement)bar.FindName("RefreshWarning");
+            var warningText = (TextBlock)bar.FindName("RefreshWarningText");
+
+            controller.Bar.RefreshAsync().GetAwaiter().GetResult();
+            Assert.Equal(Visibility.Visible, warning.Visibility);
+            Assert.Contains("Can't reach Jira", warningText.Text);
+            Assert.Same(existingTicket, controller.Bar.Tickets[0]);
+
+            client.SearchFailure = new TaskCanceledException("Test request timed out");
+            controller.Bar.RefreshAsync().GetAwaiter().GetResult();
+            Assert.Contains("Jira took too long to respond", warningText.Text);
+
+            client.SearchFailure = null;
+            // Keep the dispatcher free for the continuation from the background SLA pass.
+            var refresh = bar.Dispatcher.InvokeAsync(controller.Bar.RefreshAsync, DispatcherPriority.Background);
+            var frame = new DispatcherFrame();
+            _ = refresh.Task.Unwrap().ContinueWith(_ => frame.Continue = false, TaskScheduler.Default);
+            Dispatcher.PushFrame(frame);
+            refresh.Task.Unwrap().GetAwaiter().GetResult();
+            Assert.Equal(Visibility.Collapsed, warning.Visibility);
+            Assert.Equal(issue.Key, Assert.Single(controller.Bar.Tickets).Key);
+
+            controller.Bar.ApplyFilter(new TicketFilter { Summary = "no matching summary" });
+            Assert.True(controller.Bar.ShowEmptyText);
+            controller.Bar.TrayWarning = "Windows tray icon unavailable. Retrying…";
+            Assert.False(controller.Bar.ShowEmptyText);
+            Assert.Equal(Visibility.Visible, warning.Visibility);
+            Assert.Equal(controller.Bar.TrayWarning, warningText.Text);
+        }
+        finally
+        {
+            clientProperty.SetValue(controller, null);
+        }
+    }
+
+    private static void AssertTrayIconColors()
+    {
+        using var healthy = AppController.CreateTrayIcon(hasIssues: false);
+        using var warning = AppController.CreateTrayIcon(hasIssues: true);
+        using var green = healthy.ToBitmap();
+        using var red = warning.ToBitmap();
+        Assert.Equal(System.Drawing.Color.DarkGreen.ToArgb(), green.GetPixel(8, green.Height / 2).ToArgb());
+        Assert.Equal(System.Drawing.Color.Firebrick.ToArgb(), red.GetPixel(8, red.Height / 2).ToArgb());
     }
 
     private static void AssertUrgencyPieColors()
@@ -1216,6 +1301,7 @@ public class WindowSmokeTests
     private sealed class NullJiraClient : IJiraClient
     {
         public IReadOnlyList<JiraIssue> QueueIssues { get; set; } = [];
+        public Exception? SearchFailure { get; set; }
         public IReadOnlyList<JiraQueue> Queues { get; init; } = [];
         public Func<string, CancellationToken, Task<IReadOnlyList<JiraIssue>>>? BrowseIssues { get; init; }
         public Task<IReadOnlyList<JiraQueue>> GetQueuesAsync(CancellationToken ct = default) => Task.FromResult(Queues);
@@ -1242,7 +1328,8 @@ public class WindowSmokeTests
         public Task<JiraDurationSettings> GetTimeTrackingConfigurationAsync(CancellationToken ct = default) =>
             Task.FromResult(JiraDurationSettings.Default);
         public Task<IReadOnlyList<JiraPriority>> GetPrioritiesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<JiraPriority>>([]);
-        public Task<IReadOnlyList<JiraIssue>> SearchAsync(string jql, IReadOnlyList<JiraPriority> priorities, CancellationToken ct = default) => Task.FromResult(QueueIssues);
+        public Task<IReadOnlyList<JiraIssue>> SearchAsync(string jql, IReadOnlyList<JiraPriority> priorities, CancellationToken ct = default) =>
+            SearchFailure is { } error ? Task.FromException<IReadOnlyList<JiraIssue>>(error) : Task.FromResult(QueueIssues);
         public Task<IReadOnlyList<JiraIssueLookup>> FetchIssuesByKeyAsync(IReadOnlyList<string> keys, IReadOnlyList<JiraPriority> priorities, CancellationToken ct = default)
         {
             RequestedAddedKeys = keys;
